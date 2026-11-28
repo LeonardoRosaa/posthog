@@ -12366,6 +12366,10 @@ class TestTaskRunAPI(BaseTaskAPITest):
         response = self.client.get(f"/api/projects/@current/tasks/{task.id}/runs/{target.id}/logs/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.content.decode("utf-8").splitlines(), expected_lines)
+        ancestor_count = len(expected_lines) - len(own_log.splitlines())
+        expected_runs = [f"{ancestor.id}:0"] if ancestor else []
+        self.assertEqual(response["X-Log-Runs"].split(","), [*expected_runs, f"{target.id}:{ancestor_count}"])
+        self.assertIn("X-Log-Runs", response["Access-Control-Expose-Headers"])
 
     @parameterized.expand(
         [
@@ -12438,7 +12442,9 @@ class TestTaskRunAPI(BaseTaskAPITest):
                 (response["X-Log-Offset"], response["X-Log-Count"], response["X-Log-Preamble"]), expected_headers
             )
             self.assertEqual(response["X-Log-Origin"], str(ancestor.id))
+            self.assertEqual(response["X-Log-Runs"], f"{ancestor.id}:0,{target.id}:2")
             self.assertIn("X-Log-Origin", response["Access-Control-Expose-Headers"])
+            self.assertIn("X-Log-Runs", response["Access-Control-Expose-Headers"])
             lines = [json.loads(line) for line in response.content.decode("utf-8").splitlines()]
             turns = [
                 line["notification"]["params"]["update"]["content"]["text"]
@@ -12446,6 +12452,402 @@ class TestTaskRunAPI(BaseTaskAPITest):
                 if line["notification"]["method"] == "session/update"
             ]
             self.assertEqual(turns, expected_turns)
+
+    @staticmethod
+    def _chat_line(kind: str, text: str) -> str:
+        if kind == "user":
+            return json.dumps({"notification": {"method": "_posthog/user_message", "params": {"content": text}}})
+        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+        return json.dumps({"notification": {"method": "session/update", "params": {"update": update}}})
+
+    @parameterized.expand([("full_read", ""), ("tail_read", "?tail_bytes=1000000")])
+    @patch("posthog.storage.object_storage.read")
+    def test_logs_endpoint_stops_at_an_edit_cut(self, _name: str, query: str, mock_read):
+        task = self.create_task()
+        first = TaskRun.objects.create(task=task, team=self.team)
+        second = TaskRun.objects.create(task=task, team=self.team, state={"resume_from_run_id": str(first.id)})
+        third = TaskRun.objects.create(task=task, team=self.team, state={"resume_from_run_id": str(second.id)})
+        edited = TaskRun.objects.create(
+            task=task,
+            team=self.team,
+            state={"resume_from_run_id": str(third.id), "edit_cut": {"run_id": str(second.id), "index": 2}},
+        )
+        follow_up = TaskRun.objects.create(task=task, team=self.team, state={"resume_from_run_id": str(edited.id)})
+        line = self._chat_line
+        logs = {
+            first.log_url: [line("user", "one"), line("agent", "reply one")],
+            second.log_url: [line("user", "two"), line("agent", "reply two"), line("user", "three")],
+            third.log_url: [line("agent", "reply three"), line("user", "four")],
+            edited.log_url: [line("user", "three again"), line("agent", "new reply")],
+            follow_up.log_url: [line("user", "five")],
+        }
+        mock_read.side_effect = lambda path, missing_ok=False: "".join(f"{entry}\n" for entry in logs.get(path, []))
+
+        response = self.client.get(f"/api/projects/@current/tasks/{task.id}/runs/{follow_up.id}/logs/{query}")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        texts = [
+            line["notification"]["params"].get("content") or line["notification"]["params"]["update"]["content"]["text"]
+            for line in (json.loads(raw) for raw in response.content.decode("utf-8").splitlines())
+        ]
+        self.assertEqual(texts, ["one", "reply one", "two", "reply two", "three again", "new reply", "five"])
+        self.assertEqual(response["X-Log-Runs"], f"{first.id}:0,{second.id}:2,{edited.id}:4,{follow_up.id}:6")
+        if query:
+            self.assertEqual(response["X-Log-Origin"], str(edited.id))
+
+    @staticmethod
+    def _edit_message_attachment(task: Task, run: TaskRun) -> dict:
+        return {
+            "id": "art-chart",
+            "name": "chart.png",
+            "type": "user_attachment",
+            "storage_path": f"tasks/artifacts/team_{task.team_id}/task_{task.id}/run_{run.id}/chart.png",
+            "uploaded_at": "2026-01-01T00:00:00+00:00",
+        }
+
+    def _edit_message_fixture(self) -> tuple[Task, TaskRun, TaskRun, dict[str, list[str]]]:
+        task = self.create_task()
+        first = TaskRun.objects.create(
+            task=task, team=self.team, status=TaskRun.Status.COMPLETED, state={"initial_permission_mode": "default"}
+        )
+        first.artifacts = [self._edit_message_attachment(task, first)]
+        first.save(update_fields=["artifacts"])
+        attachment = {
+            "type": "resource_link",
+            "name": "chart.png",
+            "uri": f"file:///tmp/workspace/.posthog/attachments/{first.id}/art-chart/chart.png",
+        }
+        echo = json.dumps(
+            {
+                "notification": {
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "user_message_chunk", "content": attachment}},
+                }
+            }
+        )
+        latest = TaskRun.objects.create(
+            task=task,
+            team=self.team,
+            status=TaskRun.Status.COMPLETED,
+            state={"resume_from_run_id": str(first.id), "snapshot_external_id": "snap-latest"},
+        )
+        mode = json.dumps(
+            {
+                "notification": {
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "plan"}},
+                }
+            }
+        )
+        context = "<posthog_untrusted_context>\ninsight abc\n</posthog_untrusted_context>"
+        logs = {
+            first.log_url: [
+                mode,
+                self._chat_line("user", f"{context}\n\nshow signups"),
+                echo,
+                self._chat_line("agent", "here are signups"),
+            ],
+            latest.log_url: [
+                self._chat_line("user", "and churn?"),
+                self._chat_line("agent", "here is churn"),
+                json.dumps(
+                    {"notification": {"method": "_posthog/turn_complete", "params": {"stopReason": "end_turn"}}}
+                ),
+            ],
+        }
+        return task, first, latest, logs
+
+    @staticmethod
+    def _posthog_exec_call(command: str, status: str = "completed") -> list[str]:
+        started = {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "_meta": {"claudeCode": {"toolName": "mcp__posthog__exec"}},
+            "rawInput": {"command": command},
+        }
+        finished = {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": status}
+        return [
+            json.dumps({"notification": {"method": "session/update", "params": {"update": update}}})
+            for update in (started, finished)
+        ]
+
+    @parameterized.expand([("a_write_tool_call", "completed", True), ("a_failed_call", "failed", False)])
+    @patch("products.tasks.backend.facade.api.posthoganalytics.capture")
+    @patch("products.tasks.backend.temporal.client.execute_task_processing_workflow")
+    @patch("posthog.storage.object_storage.read")
+    def test_saving_an_edit_reports_project_changes_in_the_removed_turns(
+        self, _name: str, call_status: str, expected: bool, mock_read, _mock_workflow, mock_capture
+    ):
+        task, first, latest, logs = self._edit_message_fixture()
+        logs[latest.log_url][1:1] = self._posthog_exec_call("call dashboard-create {}", call_status)
+        mock_read.side_effect = lambda path, missing_ok=False: "".join(f"{entry}\n" for entry in logs.get(path, []))
+
+        result = tasks_facade.edit_task_run_message(
+            task.id,
+            latest.id,
+            self.team.id,
+            self.user.id,
+            message_run_id=str(first.id),
+            index=1,
+            original_text="show signups",
+            text="show weekly signups",
+        )
+
+        assert result is not None and result.run is not None
+        self.assertEqual(result.removed_turns_change_project, expected)
+        # Counts and flags only: no text of the original or the edited message, nor its context.
+        self.assertEqual(
+            [
+                (call.kwargs["event"], call.kwargs["properties"])
+                for call in mock_capture.call_args_list
+                if call.kwargs["event"].startswith("posthog_ai_message_edit_")
+            ],
+            [
+                (
+                    "posthog_ai_message_edit_saved",
+                    {
+                        "task_id": str(task.id),
+                        "run_id": str(latest.id),
+                        "removed_message_count": 3,
+                        "removed_turns_change_project": expected,
+                        "position_from_end": 2,
+                    },
+                )
+            ],
+        )
+
+    def _post_edit(self, task: Task, run: TaskRun, address_run: TaskRun, index: int, original_text: str):
+        return self.client.post(
+            f"/api/projects/@current/tasks/{task.id}/runs/{run.id}/edit_message/",
+            {
+                "address": {"run_id": str(address_run.id), "index": index},
+                "original_text": original_text,
+                "text": "show weekly signups",
+            },
+            format="json",
+        )
+
+    def _enable_edit_flag(self, enabled: bool) -> None:
+        previous = self.mock_feature_flag.side_effect
+        self.mock_feature_flag.side_effect = lambda flag_name, *args, **kwargs: (
+            enabled if flag_name == "phai-edit-messages" else previous(flag_name, *args, **kwargs)
+        )
+
+    def _warm_successor(self, task: Task, source: TaskRun, **state: Any) -> TaskRun:
+        return TaskRun.objects.create(
+            task=task,
+            team=self.team,
+            status=TaskRun.Status.QUEUED,
+            state={"prewarmed": True, "await_user_message": True, "resume_from_run_id": str(source.id), **state},
+        )
+
+    @parameterized.expand(
+        [
+            ("after_a_finished_run", "finished_run"),
+            ("hands_back_the_idle_warm_run", "warm_run"),
+            ("ends_the_live_run_between_turns", "live_run"),
+            ("a_compaction_after_the_message_keeps_it_editable", "compacted"),
+            ("cuts_at_the_prompt_request_that_sent_the_message", "prompted"),
+        ]
+    )
+    @patch("products.tasks.backend.facade.cancellation._interrupt_agent_turn")
+    @patch("products.tasks.backend.facade.cancellation._signal_complete_task", return_value="signaled")
+    @patch("products.tasks.backend.temporal.client.execute_task_processing_workflow")
+    @patch("posthog.storage.object_storage.read")
+    def test_edit_message_starts_a_cold_successor_with_the_cut(
+        self, _name: str, case: str, mock_read, mock_workflow, mock_signal, _mock_interrupt
+    ):
+        self._enable_edit_flag(True)
+        task, first, latest, logs = self._edit_message_fixture()
+        mock_read.side_effect = lambda path, missing_ok=False: "".join(f"{entry}\n" for entry in logs.get(path, []))
+        stopped = self._warm_successor(task, latest) if case == "warm_run" else None
+        if case == "compacted":
+            logs[latest.log_url].append(
+                json.dumps({"notification": {"method": "_posthog/compact_boundary", "params": {}}})
+            )
+        if case == "live_run":
+            TaskRun.objects.filter(id=latest.id).update(status=TaskRun.Status.IN_PROGRESS)
+            stopped = latest
+        message_index = 1
+        if case == "prompted":
+            prompt = [{"type": "text", "text": "show signups"}]
+            logs[first.log_url].insert(
+                1, json.dumps({"notification": {"method": "session/prompt", "id": 2, "params": {"prompt": prompt}}})
+            )
+            message_index = 2
+
+        response = self._post_edit(task, latest, first, message_index, "show signups")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        successor = TaskRun.objects.get(id=response.json()["run"]["id"])
+        self.assertEqual(successor.state["resume_from_run_id"], str(latest.id))
+        self.assertEqual(successor.state["edit_cut"], {"run_id": str(first.id), "index": 1})
+        self.assertEqual(
+            successor.state["pending_user_message"],
+            "<posthog_untrusted_context>\ninsight abc\n</posthog_untrusted_context>\n\nshow weekly signups",
+        )
+        self.assertEqual(successor.state["initial_permission_mode"], "plan")
+        self.assertNotIn("snapshot_external_id", successor.state)
+        self.assertEqual(successor.state["pending_user_artifact_ids"], ["art-chart"])
+        self.assertEqual(successor.artifacts, [self._edit_message_attachment(task, first)])
+        mock_workflow.assert_called_once()
+        if stopped is None:
+            mock_signal.assert_not_called()
+        else:
+            stopped.refresh_from_db()
+            self.assertEqual(stopped.state["cancel_source"], "message_edit")
+            self.assertEqual(
+                [(call.args[0].id, call.args[1]) for call in mock_signal.call_args_list],
+                [(stopped.id, TaskRun.Status.CANCELLED)],
+            )
+
+    @parameterized.expand(
+        [
+            ("flag_off", "flag_off", status.HTTP_403_FORBIDDEN, "edit_messages_disabled"),
+            ("not_the_task_creator", "no_creator", status.HTTP_403_FORBIDDEN, "not_task_creator"),
+            ("text_does_not_match", "other_text", status.HTTP_409_CONFLICT, "conversation_changed"),
+            ("address_is_an_agent_message", "agent_index", status.HTTP_409_CONFLICT, "conversation_changed"),
+            ("live_run_is_mid_turn", "mid_turn", status.HTTP_409_CONFLICT, "run_active"),
+            ("live_run_has_a_message_on_its_way", "queued_message", status.HTTP_409_CONFLICT, "run_active"),
+            ("ending_the_live_run_fails", "end_fails", status.HTTP_503_SERVICE_UNAVAILABLE, "run_end_failed"),
+            ("a_clear_follows_the_message", "cleared", status.HTTP_409_CONFLICT, "before_clear"),
+            ("the_message_is_an_agent_command", "command", status.HTTP_409_CONFLICT, "agent_command"),
+            ("the_task_started_from_slack", "slack", status.HTTP_403_FORBIDDEN, "slack_task"),
+            ("a_newer_run_continued_it", "newer_run", status.HTTP_409_CONFLICT, "conversation_changed"),
+            ("the_warm_run_took_a_message", "activating_warm_run", status.HTTP_409_CONFLICT, "conversation_changed"),
+        ]
+    )
+    @patch("products.tasks.backend.facade.cancellation._interrupt_agent_turn")
+    @patch("products.tasks.backend.facade.cancellation._signal_complete_task", return_value="unavailable")
+    @patch("products.tasks.backend.temporal.client.execute_task_processing_workflow")
+    @patch("posthog.storage.object_storage.read")
+    def test_edit_message_refusals_create_no_run(
+        self,
+        _name: str,
+        case: str,
+        expected_status: int,
+        expected_code: str,
+        mock_read,
+        mock_workflow,
+        _mock_signal,
+        _mock_interrupt,
+    ):
+        self._enable_edit_flag(case != "flag_off")
+        task, first, latest, logs = self._edit_message_fixture()
+        mock_read.side_effect = lambda path, missing_ok=False: "".join(f"{entry}\n" for entry in logs.get(path, []))
+        if case == "no_creator":
+            Task.objects.filter(id=task.id).update(created_by=None)
+        if case in ("mid_turn", "queued_message", "end_fails"):
+            TaskRun.objects.filter(id=latest.id).update(status=TaskRun.Status.IN_PROGRESS)
+        if case == "mid_turn":
+            logs[latest.log_url].append(self._chat_line("user", "and retention?"))
+        if case == "queued_message":
+            latest.record_pending_followup_message("msg-1", "and retention?", accepted_at=django_timezone.now())
+        if case == "newer_run":
+            TaskRun.objects.create(task=task, team=self.team, state={"resume_from_run_id": str(latest.id)})
+        if case == "activating_warm_run":
+            self._warm_successor(task, latest, warm_activation_started=True)
+        if case == "cleared":
+            logs[latest.log_url].append(
+                json.dumps({"notification": {"method": "_posthog/conversation_cleared", "params": {}}})
+            )
+        if case == "command":
+            logs[latest.log_url].append(self._chat_line("user", "/compact"))
+        if case == "slack":
+            Task.objects.filter(id=task.id).update(origin_product=Task.OriginProduct.SLACK)
+        run_count = task.runs.count()
+
+        address_run, index, original_text = first, 1, "show signups"
+        if case == "agent_index":
+            index = 3
+        if case == "other_text":
+            original_text = "show other things"
+        if case == "command":
+            address_run, index, original_text = latest, 3, "/compact"
+        response = self._post_edit(task, latest, address_run, index, original_text)
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+        self.assertEqual(response.json()["code"], expected_code)
+        self.assertEqual(task.runs.count(), run_count)
+        mock_workflow.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ("counts_the_messages_after_the_cut_across_runs", "count", status.HTTP_200_OK, None),
+            ("notes_project_changes_in_the_removed_turns", "project_change", status.HTTP_200_OK, None),
+            ("flag_off", "flag_off", status.HTTP_403_FORBIDDEN, "edit_messages_disabled"),
+            ("not_the_task_creator", "no_creator", status.HTTP_403_FORBIDDEN, "not_task_creator"),
+            ("text_does_not_match", "other_text", status.HTTP_409_CONFLICT, "conversation_changed"),
+        ]
+    )
+    @patch("products.tasks.backend.facade.api.posthoganalytics.capture")
+    @patch("products.tasks.backend.temporal.client.execute_task_processing_workflow")
+    @patch("posthog.storage.object_storage.read")
+    def test_edit_message_preview(
+        self,
+        _name: str,
+        case: str,
+        expected_status: int,
+        expected_code: str | None,
+        mock_read,
+        mock_workflow,
+        mock_capture,
+    ):
+        self._enable_edit_flag(case != "flag_off")
+        task, first, latest, logs = self._edit_message_fixture()
+        mock_read.side_effect = lambda path, missing_ok=False: "".join(f"{entry}\n" for entry in logs.get(path, []))
+        if case == "no_creator":
+            Task.objects.filter(id=task.id).update(created_by=None)
+        if case == "project_change":
+            logs[latest.log_url][1:1] = self._posthog_exec_call('call dashboard-create {"name": "Churn"}')
+        run_count = task.runs.count()
+
+        response = self.client.post(
+            f"/api/projects/@current/tasks/{task.id}/runs/{latest.id}/edit_message_preview/",
+            {
+                "address": {"run_id": str(first.id), "index": 1},
+                "original_text": "show other things" if case == "other_text" else "show signups",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+        if expected_code is None:
+            # The agent's reply in the first run, then the next question and its reply in the latest run.
+            self.assertEqual(
+                response.json(),
+                {"removed_message_count": 3, "removed_turns_change_project": case == "project_change"},
+            )
+            self.assertEqual(
+                [
+                    (call.kwargs["event"], call.kwargs["properties"])
+                    for call in mock_capture.call_args_list
+                    if call.kwargs["event"].startswith("posthog_ai_message_edit_")
+                ],
+                [
+                    (
+                        "posthog_ai_message_edit_started",
+                        {
+                            "task_id": str(task.id),
+                            "run_id": str(latest.id),
+                            "removed_message_count": 3,
+                            "removed_turns_change_project": case == "project_change",
+                            "position_from_end": 2,
+                        },
+                    )
+                ],
+            )
+        else:
+            self.assertEqual(response.json()["code"], expected_code)
+            self.assertFalse(
+                [
+                    call
+                    for call in mock_capture.call_args_list
+                    if call.kwargs["event"].startswith("posthog_ai_message_edit_")
+                ]
+            )
+        self.assertEqual(task.runs.count(), run_count)
+        mock_workflow.assert_not_called()
 
     @parameterized.expand(
         [
@@ -12496,6 +12898,7 @@ class TestTaskRunAPI(BaseTaskAPITest):
         response = self.client.get(f"/api/projects/@current/tasks/{task.id}/runs/{target.id}/logs/")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("X-Log-Runs", response)
         lines = [json.loads(line) for line in response.content.decode("utf-8").splitlines()]
         runs = {"earlier": str(sibling.id), "target": str(target.id)}
         if len(expected_runs) == 1:
@@ -14013,7 +14416,7 @@ class TestTaskRunStreamAPI(BaseTaskAPITest):
         task, run = self._make_thin_tail_run_with_backlog()
 
         with patch(
-            "products.tasks.backend.facade.api.read_task_run_log_content",
+            "products.tasks.backend.facade.api.read_task_run_conversation_log_entries",
             side_effect=Exception("storage timeout"),
         ):
             response = self.client.get(self._stream_url(task, run), headers={"accept": "text/event-stream"})

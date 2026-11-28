@@ -111,6 +111,10 @@ import type {
     TaskRunLivingArtifactOpenResponseApi,
     TaskRunLivingArtifactResponseApi,
     TaskRunLivingArtifactsResponseApi,
+    TaskRunMessageEditPreviewRequestApi,
+    TaskRunMessageEditPreviewResponseApi,
+    TaskRunMessageEditRequestApi,
+    TaskRunMessageEditResponseApi,
     TaskRunPostHogReferencesRequestApi,
     TaskRunPostHogReferencesResponseApi,
     TaskRunRelayMessageRequestApi,
@@ -2010,6 +2014,55 @@ export const tasksRunsConnectionTokenRetrieve = async (
         ...options,
         method: 'GET',
     })
+}
+
+export const getTasksRunsEditMessageCreateUrl = (projectId: string, taskId: string, id: string) => {
+    return `/api/projects/${projectId}/tasks/${taskId}/runs/${id}/edit_message/`
+}
+
+/**
+ * Replace a user message in a run's conversation and answer the new text. A live run must be between turns, and the server ends it first. The server starts a successor run whose conversation ends before the edited message, so the message and everything after it drop out of the logs of the successor and of every run that continues it. The new message keeps the original's attached context and permission mode. The successor starts in a new sandbox without the previous snapshot. A refused edit creates no run.
+ * @summary Edit a sent message
+ */
+export const tasksRunsEditMessageCreate = async (
+    projectId: string,
+    taskId: string,
+    id: string,
+    taskRunMessageEditRequestApi: TaskRunMessageEditRequestApi,
+    options?: RequestInit
+): Promise<TaskRunMessageEditResponseApi> => {
+    return apiMutator<TaskRunMessageEditResponseApi>(getTasksRunsEditMessageCreateUrl(projectId, taskId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(taskRunMessageEditRequestApi),
+    })
+}
+
+export const getTasksRunsEditMessagePreviewCreateUrl = (projectId: string, taskId: string, id: string) => {
+    return `/api/projects/${projectId}/tasks/${taskId}/runs/${id}/edit_message_preview/`
+}
+
+/**
+ * Count the messages that saving an edit at an address would remove: the user and assistant messages after the edited one across the run's whole history, without tool calls or markers. Runs the same ownership, flag and address checks as saving, and changes nothing.
+ * @summary Preview an edit of a sent message
+ */
+export const tasksRunsEditMessagePreviewCreate = async (
+    projectId: string,
+    taskId: string,
+    id: string,
+    taskRunMessageEditPreviewRequestApi: TaskRunMessageEditPreviewRequestApi,
+    options?: RequestInit
+): Promise<TaskRunMessageEditPreviewResponseApi> => {
+    return apiMutator<TaskRunMessageEditPreviewResponseApi>(
+        getTasksRunsEditMessagePreviewCreateUrl(projectId, taskId, id),
+        {
+            ...options,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...options?.headers },
+            body: JSON.stringify(taskRunMessageEditPreviewRequestApi),
+        }
+    )
 }
 
 export const getTasksRunsPreviewRetrieveUrl = (projectId: string, taskId: string, id: string) => {

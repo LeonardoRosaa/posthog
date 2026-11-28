@@ -1,4 +1,4 @@
-import { BindLogic, useActions, useValues } from 'kea'
+import { BindLogic, useActions, useMountedLogic, useValues } from 'kea'
 import { type MutableRefObject, useEffect, useMemo, useRef } from 'react'
 
 import { cn } from 'lib/utils/css-classes'
@@ -7,6 +7,7 @@ import { userLogic } from 'scenes/userLogic'
 import type { AttachedContextItem } from '~/layout/ai/attachedContext'
 
 import { runInteractionLogic, type RunInteractionLogicProps } from 'products/posthog_ai/frontend/api/logics'
+import { MessageEditingContext } from 'products/posthog_ai/frontend/api/primitives'
 // Eager, NOT the lazy `api/readableRun` facade: the runner scene is already a route-split chunk and the run
 // surface is its primary content, so a second `lazy()` would only add a redundant chunk fetch + Suspense
 // flash. The inbox embeds keep the lazy `ReadonlyRunSurface`.
@@ -16,9 +17,11 @@ import { QuillTaskComposerSkeleton } from '../../../components/quill/QuillTaskCo
 import { RunEscapeBoundary, type RunEscapeBoundaryProps } from '../../../components/RunEscapeBoundary'
 import { useForegroundStream } from '../../../hooks/useForegroundStream'
 import { useThreadSkin } from '../../../hooks/useThreadSkin'
+import { messageEditLogic } from '../../../logics/messageEditLogic'
 import { resolveRunStreamKey } from '../../../logics/retainedLogics'
 import { runCancellationLogic } from '../../../logics/runCancellationLogic'
 import type { RunContinuationHandoff } from '../../../logics/runInteractionLogic'
+import { OriginProduct } from '../../../types/taskTypes'
 import { taskDetailSceneLogic } from '../taskDetailSceneLogic'
 import { TaskRunComposer } from './TaskRunComposer'
 
@@ -68,6 +71,7 @@ export function TaskRunChat({
     // Staff can view tasks they don't own (support/debugging); those are read-only — hide the composer so
     // they can't try to drive a run they can't control (the backend rejects the write anyway).
     const readOnly = !!user?.is_staff && !!task?.created_by && task.created_by.id !== user.id
+    const isTaskCreator = !!user && task?.created_by?.id === user.id
     // The scene logic is keyed by task, so `selectedRun` can name a different run than this surface renders
     // — the side panel opens `task.latest_run` while the page follows a `?runId=` link or a newer run. Read
     // the run's setup only when the two agree; a mismatch would launch the successor on another run's config.
@@ -121,6 +125,8 @@ export function TaskRunChat({
             <TaskRunChatContent
                 logicProps={logicProps}
                 readOnly={readOnly}
+                canEditMessages={isTaskCreator && !readOnly}
+                startedFromSlack={task?.origin_product === OriginProduct.SLACK}
                 escapeScope={escapeScope}
                 autoFocus={autoFocus}
                 flushDraftRef={flushDraftRef}
@@ -134,6 +140,8 @@ export function TaskRunChat({
 function TaskRunChatContent({
     logicProps,
     readOnly,
+    canEditMessages,
+    startedFromSlack,
     escapeScope,
     autoFocus,
     flushDraftRef,
@@ -142,6 +150,8 @@ function TaskRunChatContent({
 }: {
     logicProps: RunInteractionLogicProps
     readOnly: boolean
+    canEditMessages: boolean
+    startedFromSlack: boolean
     escapeScope: RunEscapeBoundaryProps['scope']
     autoFocus?: boolean
     flushDraftRef: MutableRefObject<() => void>
@@ -151,7 +161,7 @@ function TaskRunChatContent({
     const textAreaRef = useRef<HTMLTextAreaElement>(null)
     const skin = useThreadSkin()
     const { handleEscape } = useActions(runInteractionLogic(logicProps))
-    const { cancellationState } = useValues(runInteractionLogic(logicProps))
+    const { cancellationState, queuedMessages } = useValues(runInteractionLogic(logicProps))
     const { clearCancellation } = useActions(
         runCancellationLogic({ streamKey: logicProps.streamKey ?? logicProps.runId })
     )
@@ -160,6 +170,19 @@ function TaskRunChatContent({
     // foreground stream (same key resolution as `RunSurface.Root`). A read-only staff view omits the
     // composer and could never answer a forced prompt, so it stays a background consumer.
     useForegroundStream(readOnly ? null : (logicProps.streamKey ?? logicProps.runId))
+    const streamKey = logicProps.streamKey ?? logicProps.runId
+    const { onRunStarted } = logicProps
+    const messageEditing = useMemo(
+        () => (canEditMessages ? { streamKey, onRunStarted } : null),
+        [canEditMessages, streamKey, onRunStarted]
+    )
+    // Mounted here as well as by each message, so the context below survives a thread with no messages yet.
+    const editLogicProps = messageEditing ?? { streamKey }
+    useMountedLogic(messageEditLogic(editLogicProps))
+    const { setEditContext } = useActions(messageEditLogic(editLogicProps))
+    useEffect(() => {
+        setEditContext(startedFromSlack, queuedMessages.length)
+    }, [setEditContext, startedFromSlack, queuedMessages.length])
     return (
         // `RunSurface.Root` and `runInteractionLogic` deliberately share the same stream key (`streamKey ?? runId`,
         // resolved inside each): the composer slot's gating must read the exact stream the thread renders. The
@@ -179,12 +202,14 @@ function TaskRunChatContent({
                 disabled={readOnly}
                 className={cn('@container/thread flex flex-col h-full', skin === 'lemon' && '-mx-4')}
             >
-                <RunSurface.Thread
-                    restoreReadPosition
-                    className="flex-1 min-h-0"
-                    listClassName="py-4"
-                    rowClassName="px-4"
-                />
+                <MessageEditingContext.Provider value={messageEditing}>
+                    <RunSurface.Thread
+                        restoreReadPosition
+                        className="flex-1 min-h-0"
+                        listClassName="py-4"
+                        rowClassName="px-4"
+                    />
+                </MessageEditingContext.Provider>
                 {/* Stay live (stream keeps flowing) but omit the composer entirely for a read-only viewer. */}
                 {!readOnly && (
                     <RunSurface.Composer

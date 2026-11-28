@@ -99,7 +99,7 @@ from products.tasks.backend.facade.client_provenance import (
     is_sandbox_origin_request,
 )
 from products.tasks.backend.facade.compute_quota import ComputeBillingLimitExceeded
-from products.tasks.backend.facade.contracts import TaskAnalysisError, TaskRunLogAppendUnserialized
+from products.tasks.backend.facade.contracts import TaskAnalysisError, TaskRunLogAppendUnserialized, TaskRunLogSourceDTO
 from products.tasks.backend.facade.metrics import (
     StreamConnectionOutcome,
     StreamTokenRoute,
@@ -208,6 +208,10 @@ from products.tasks.backend.presentation.serializers import (
     TaskRunLivingArtifactsResponseSerializer,
     TaskRunLogsQuerySerializer,
     TaskRunLogsView,
+    TaskRunMessageEditPreviewRequestSerializer,
+    TaskRunMessageEditPreviewResponseSerializer,
+    TaskRunMessageEditRequestSerializer,
+    TaskRunMessageEditResponseSerializer,
     TaskRunPostHogReferencesRequestSerializer,
     TaskRunPostHogReferencesResponseSerializer,
     TaskRunRelayMessageRequestSerializer,
@@ -369,11 +373,12 @@ def _release_backlog_bytes(size_bytes: int) -> None:
     _backlog_inflight_bytes -= size_bytes
 
 
-def _parse_backlog(log_content: str) -> tuple[list[dict], TaskRunStreamBacklogIndex]:
+def _parse_backlog(log_lines: list[str]) -> tuple[list[dict | None], TaskRunStreamBacklogIndex]:
     # Runs via asyncio.to_thread: parsing a log at the byte cap takes long
     # enough to stall every other stream on the ASGI event loop.
-    entries = list(tasks_facade.parse_task_run_log_entries(log_content))
-    return entries, TaskRunStreamBacklogIndex(entries)
+    # A line that does not parse keeps its position as ``None``, so `log-<n>` stays the logs endpoint's index.
+    entries = [next(tasks_facade.parse_task_run_log_entries(line), None) for line in log_lines]
+    return entries, TaskRunStreamBacklogIndex([entry for entry in entries if entry is not None])
 
 
 TASK_RUN_ARTIFACT_UPLOAD_EXPIRATION_SECONDS = 60 * 60
@@ -3564,7 +3569,10 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
             "it reads the log, so events after the snapshot reach the live stream. Pass tail_bytes to read only "
             "the latest turns first, add before to page back through older turns, or add start to read every "
             "entry after the ones a client holds. X-Log-Origin names the first run of the chain: indexes from responses "
-            "with different origins do not match. A Pi run returns its full log without the X-Log headers. Pass "
+            "with different origins do not match. X-Log-Runs lists each run of the chain, oldest first, as "
+            "`<run_id>:<start>`, where start is the index in the joined log of that run's first entry, so an entry's "
+            "index within its own run's log is its index minus that start. Full reads carry it too. A Pi run returns "
+            "its full log without the X-Log headers. Pass "
             "view=thread to drop the duplicate tool response copy that a rendered conversation does not use."
         ),
     )
@@ -3577,6 +3585,211 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
     def log_entries(self, request, pk=None, **kwargs):
         return self._logs_response(request, pk)
 
+    _MESSAGE_EDIT_REFUSALS: dict[tasks_contracts.TaskRunMessageEditRefusal, tuple[int, str]] = {
+        tasks_contracts.TaskRunMessageEditRefusal.NOT_TASK_CREATOR: (
+            status.HTTP_403_FORBIDDEN,
+            "Only the person who started this chat can edit its messages.",
+        ),
+        tasks_contracts.TaskRunMessageEditRefusal.RUN_ACTIVE: (
+            status.HTTP_409_CONFLICT,
+            "Wait for the reply to finish, then edit the message.",
+        ),
+        tasks_contracts.TaskRunMessageEditRefusal.CONVERSATION_CHANGED: (
+            status.HTTP_409_CONFLICT,
+            "This chat changed after it loaded. Reload it and try again.",
+        ),
+        tasks_contracts.TaskRunMessageEditRefusal.UNSUPPORTED_RUNTIME: (
+            status.HTTP_409_CONFLICT,
+            "Messages in this chat can't be edited.",
+        ),
+        tasks_contracts.TaskRunMessageEditRefusal.BEFORE_CLEAR: (
+            status.HTTP_409_CONFLICT,
+            "Messages before /clear can't be edited.",
+        ),
+        tasks_contracts.TaskRunMessageEditRefusal.AGENT_COMMAND: (
+            status.HTTP_409_CONFLICT,
+            "Commands can't be edited.",
+        ),
+        tasks_contracts.TaskRunMessageEditRefusal.SLACK_TASK: (
+            status.HTTP_403_FORBIDDEN,
+            "Messages in chats started from Slack can't be edited.",
+        ),
+        tasks_contracts.TaskRunMessageEditRefusal.RUN_END_FAILED: (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Couldn't stop the agent to save your edit. Try again.",
+        ),
+    }
+
+    def _message_edit_gate(self, request, task_id: str, pk) -> Response | None:
+        """The checks a save and its preview share: the flag, PostHog AI access, code access and the run's data."""
+        if is_sandbox_origin_request(request):
+            return _sandbox_run_disabled_response()
+        user = cast(User, request.user)
+        if not (
+            tasks_facade.edit_messages_enabled(self.team, user)
+            and tasks_access.get_posthog_ai_access_decision(user, self.organization).allowed
+        ):
+            return Response(
+                TaskRunErrorResponseSerializer(
+                    {"detail": "Editing messages isn't available to you.", "code": "edit_messages_disabled"}
+                ).data,
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if not tasks_facade.task_exempt_from_code_access(task_id, self.team_id) and (
+            access_response := code_access_required_response(request, self.organization, task_id=task_id)
+        ):
+            return access_response
+        if not run_context.may_read_task_run_context(request=request, team_id=self.team_id, task_id=task_id, run_id=pk):
+            raise PermissionDenied("The analytics data in this task run is not available to you.")
+        return None
+
+    @validated_request(
+        request_serializer=TaskRunMessageEditPreviewRequestSerializer,
+        responses={
+            200: OpenApiResponse(
+                response=TaskRunMessageEditPreviewResponseSerializer,
+                description="How many messages saving the edit would remove, and whether they changed the project",
+            ),
+            403: OpenApiResponse(
+                response=TaskRunErrorResponseSerializer,
+                description=(
+                    "Editing is not enabled for the user (code `edit_messages_disabled`), the user did not create "
+                    "the task (code `not_task_creator`), or PostHog Desktop access is required"
+                ),
+            ),
+            404: OpenApiResponse(description="Task or run not found"),
+            409: OpenApiResponse(
+                response=TaskRunErrorResponseSerializer,
+                description=(
+                    "The address does not point at a user message with the original text in this run's "
+                    "conversation (code `conversation_changed`), or the task's runtime keeps no message addresses "
+                    "(code `unsupported_runtime`)"
+                ),
+            ),
+        },
+        summary="Preview an edit of a sent message",
+        description=(
+            "Count the messages that saving an edit at an address would remove: the user and assistant messages "
+            "after the edited one across the run's whole history, without tool calls or markers. Runs the same "
+            "ownership, flag and address checks as saving, and changes nothing."
+        ),
+    )
+    @action(detail=True, methods=["post"], url_path="edit_message_preview", required_scopes=["task:read"])
+    def edit_message_preview(self, request, pk=None, **kwargs):
+        task_id = self._ensure_task_accessible()
+        if gate_response := self._message_edit_gate(request, task_id, pk):
+            return gate_response
+        address = request.validated_data["address"]
+        preview = tasks_facade.preview_task_run_message_edit(
+            task_id,
+            pk,
+            self.team_id,
+            cast(User, request.user).id,
+            message_run_id=str(address["run_id"]),
+            index=address["index"],
+            original_text=request.validated_data["original_text"],
+        )
+        if preview is None:
+            raise NotFound()
+        if preview.refusal is not None:
+            status_code, detail = self._MESSAGE_EDIT_REFUSALS[preview.refusal]
+            return Response(
+                TaskRunErrorResponseSerializer({"detail": detail, "code": preview.refusal.value}).data,
+                status=status_code,
+            )
+        return Response(
+            TaskRunMessageEditPreviewResponseSerializer(
+                {
+                    "removed_message_count": preview.removed_message_count,
+                    "removed_turns_change_project": preview.removed_turns_change_project,
+                }
+            ).data
+        )
+
+    @validated_request(
+        request_serializer=TaskRunMessageEditRequestSerializer,
+        responses={
+            200: OpenApiResponse(
+                response=TaskRunMessageEditResponseSerializer, description="The successor run was started"
+            ),
+            400: OpenApiResponse(response=TaskRunErrorResponseSerializer, description="The successor run is invalid"),
+            403: OpenApiResponse(
+                response=TaskRunErrorResponseSerializer,
+                description=(
+                    "Editing is not enabled for the user (code `edit_messages_disabled`), the user did not create "
+                    "the task (code `not_task_creator`), the task started from Slack (code `slack_task`), or "
+                    "PostHog Desktop access is required"
+                ),
+            ),
+            404: OpenApiResponse(description="Task or run not found"),
+            409: OpenApiResponse(
+                response=TaskRunErrorResponseSerializer,
+                description=(
+                    "The run is mid-turn or has a message on its way to the agent (code `run_active`), the address does not point at a user message "
+                    "with the original text in this run's conversation, or a newer run continued it (code "
+                    "`conversation_changed`), the message is an agent slash command (code `agent_command`), a "
+                    "`/clear` follows the message (code `before_clear`), or the task's runtime keeps no message addresses (code "
+                    "`unsupported_runtime`)"
+                ),
+            ),
+            429: OpenApiResponse(
+                response=TaskRunErrorResponseSerializer, description="Team is over its posthog_code usage limit"
+            ),
+            503: OpenApiResponse(
+                response=TaskRunErrorResponseSerializer,
+                description="A live run could not be ended for the edit (code `run_end_failed`); no run was started",
+            ),
+        },
+        summary="Edit a sent message",
+        description=(
+            "Replace a user message in a run's conversation and answer the new text. A live run must be between "
+            "turns, and the server ends it first. The server starts a "
+            "successor run whose conversation ends before the edited message, so the message and everything after "
+            "it drop out of the logs of the successor and of every run that continues it. The new message keeps "
+            "the original's attached context and permission mode. The successor starts in a new sandbox without "
+            "the previous snapshot. A refused edit creates no run."
+        ),
+    )
+    @action(detail=True, methods=["post"], url_path="edit_message", required_scopes=["task:write"])
+    def edit_message(self, request, pk=None, **kwargs):
+        task_id = self._ensure_task_accessible()
+        if gate_response := self._message_edit_gate(request, task_id, pk):
+            return gate_response
+        user = cast(User, request.user)
+        if limit_response := usage_limit_response(request.user, self.team_id):
+            return limit_response
+
+        address = request.validated_data["address"]
+        result = tasks_facade.edit_task_run_message(
+            task_id,
+            pk,
+            self.team_id,
+            user.id,
+            message_run_id=str(address["run_id"]),
+            index=address["index"],
+            original_text=request.validated_data["original_text"],
+            text=request.validated_data["text"],
+        )
+        if result is None:
+            raise NotFound()
+        if result.refusal is not None:
+            status_code, detail = self._MESSAGE_EDIT_REFUSALS[result.refusal]
+            return Response(
+                TaskRunErrorResponseSerializer({"detail": detail, "code": result.refusal.value}).data,
+                status=status_code,
+            )
+        assert result.run is not None
+        if result.run.error is not None:
+            return TaskViewSet._task_error_response(result.run.error)
+        run = (
+            tasks_facade.get_task_run_detail(result.run.run_id, task_id, self.team_id, user_id=user.id)
+            if result.run.run_id is not None
+            else None
+        )
+        if run is None:
+            raise NotFound()
+        return Response(TaskRunMessageEditResponseSerializer({"run": run}).data)
+
     def _logs_response(self, request, pk) -> HttpResponse:
         task_id = self._ensure_task_accessible()
         query = request.validated_query_data
@@ -3584,9 +3797,12 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
         with timer("mark_watched"):
             tasks_facade.mark_task_run_stream_watched(pk, task_id, self.team_id)
         log_slice = None
+        log_runs: tuple[tasks_contracts.TaskRunLogRunDTO, ...] = ()
         with timer("s3_read"):
             if "tail_bytes" not in query:
-                log_content = tasks_facade.read_task_run_conversation_logs(pk, task_id, self.team_id)
+                full_log = tasks_facade.read_task_run_conversation_log(pk, task_id, self.team_id)
+                log_content = full_log.content if full_log else None
+                log_runs = full_log.runs if full_log else ()
             else:
                 log_slice = tasks_facade.read_task_run_conversation_log_slice(
                     pk,
@@ -3597,23 +3813,28 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                     start=query.get("start"),
                 )
                 log_content = log_slice.content if log_slice else None
+                log_runs = log_slice.runs if log_slice else ()
         if log_content is None:
             raise NotFound()
         if query["view"] == TaskRunLogsView.THREAD:
             with timer("thread_view"):
                 log_content = tasks_facade.thread_view_of_log_content(log_content)
         response = HttpResponse(log_content, content_type="application/jsonl")
+        exposed_headers: list[str] = []
+        if log_runs:
+            response["X-Log-Runs"] = ",".join(f"{run.run_id}:{run.start}" for run in log_runs)
+            exposed_headers.append("X-Log-Runs")
         if log_slice is not None and log_slice.sliced:
             response["X-Log-Offset"] = str(log_slice.offset)
             response["X-Log-Count"] = str(log_slice.count)
             response["X-Log-Preamble"] = str(log_slice.preamble)
             response["X-Log-Turns-Before"] = str(log_slice.turns_before)
             response["X-Log-Origin"] = log_slice.origin
+            exposed_headers += ["X-Log-Offset", "X-Log-Count", "X-Log-Preamble", "X-Log-Turns-Before", "X-Log-Origin"]
+        if exposed_headers:
             # A cross-origin frontend (standalone OAuth mode) can read only exposed headers, and a page whose
             # headers it cannot read looks like the whole log.
-            response["Access-Control-Expose-Headers"] = (
-                "X-Log-Offset, X-Log-Count, X-Log-Preamble, X-Log-Turns-Before, X-Log-Origin"
-            )
+            response["Access-Control-Expose-Headers"] = ", ".join(exposed_headers)
 
         response["Cache-Control"] = "no-cache"
         response["Server-Timing"] = timer.to_header_string()
@@ -4479,13 +4700,13 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
         # the generator, after SSE admission, off the event loop.
         thin_tail = run_stream_thin_tail(stream_info.state) and not start_latest
         backlog_serve_after: int | None = None
-        backlog_log_urls: list[str] = []
+        backlog_sources: tuple[TaskRunLogSourceDTO, ...] = ()
         if thin_tail:
             if not last_event_id:
                 backlog_serve_after = -1
             else:
                 backlog_serve_after = parse_log_cursor(last_event_id)
-            backlog_log_urls = tasks_facade.get_task_run_log_urls(pk, task_id, self.team_id) or []
+            backlog_sources = tasks_facade.get_task_run_conversation_log_sources(pk, task_id, self.team_id) or ()
 
         async def async_stream() -> AsyncGenerator[bytes]:
             redis_stream = TaskRunRedisStream(stream_key, use_dedicated_stream)
@@ -4536,7 +4757,7 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                     try:
                         try:
                             backlog_bytes = await asyncio.to_thread(
-                                tasks_facade.get_task_run_log_size, backlog_log_urls
+                                tasks_facade.get_task_run_log_size, [source.log_url for source in backlog_sources]
                             )
                             observe_stream_backlog_bytes(origin_product, backlog_bytes)
                             backlog_oversized = backlog_bytes > settings.TASK_RUN_STREAM_BACKLOG_MAX_BYTES
@@ -4549,7 +4770,7 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                                     stream_key=stream_key,
                                     backlog_bytes=backlog_bytes,
                                 )
-                                log_content = ""
+                                log_lines: list[str] = []
                             elif not _try_reserve_backlog_bytes(backlog_bytes):
                                 # The worker already holds its budget's worth of parsed
                                 # logs; refuse this replay so RSS stays bounded no matter
@@ -4565,11 +4786,11 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                                 return
                             else:
                                 backlog_reserved = backlog_bytes
-                                log_content = await asyncio.to_thread(
-                                    tasks_facade.read_task_run_log_content, backlog_log_urls
+                                log_lines = await asyncio.to_thread(
+                                    tasks_facade.read_task_run_conversation_log_entries, backlog_sources
                                 )
-                            backlog_entries, backlog_index = await asyncio.to_thread(_parse_backlog, log_content)
-                            del log_content
+                            backlog_entries, backlog_index = await asyncio.to_thread(_parse_backlog, log_lines)
+                            del log_lines
                         except Exception:
                             outcome = "backlog_error"
                             logger.exception("task_run_stream_backlog_read_failed", stream_key=stream_key)
@@ -4584,10 +4805,10 @@ class TaskRunViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                         backlog_served = 0
                         try:
                             for backlog_position in range(serve_after + 1, len(backlog_entries)):
-                                yield format_sse_event(
-                                    backlog_entries[backlog_position],
-                                    event_id=format_log_cursor(backlog_position),
-                                )
+                                backlog_entry = backlog_entries[backlog_position]
+                                if backlog_entry is None:
+                                    continue
+                                yield format_sse_event(backlog_entry, event_id=format_log_cursor(backlog_position))
                                 backlog_served += 1
                                 await redis_stream.refresh_watched()
                                 now = asyncio.get_running_loop().time()

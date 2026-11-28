@@ -5,7 +5,6 @@ import hashlib
 import logging
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -77,6 +76,7 @@ from products.posthog_ai.backend.task_ownership import (
 )
 from products.tasks.backend.constants import (
     AGENT_OTEL_TELEMETRY_STATE_KEY,
+    ALL_INITIAL_PERMISSION_MODE_CHOICES,
     ANALYSIS_TARGET_IMAGE_ID_STATE_KEY,
     ANALYSIS_TARGET_IMAGE_NAME_STATE_KEY,
     ANALYSIS_TARGET_REPOSITORY_STATE_KEY,
@@ -87,6 +87,7 @@ from products.tasks.backend.constants import (
     CODEX_OWN_SUBSCRIPTION_CLOUD_FEATURE_FLAG as CODEX_OWN_SUBSCRIPTION_CLOUD_FEATURE_FLAG,
     DEV_STACK_PREVIEW_PORT,
     DEV_STACK_PREVIEW_STATE_KEY,
+    EDIT_CUT_STATE_KEY,
     FINAL_MESSAGE_MAX_CHARS,
     GITHUB_PR_URL_PREFIX as GITHUB_PR_URL_PREFIX,  # re-exported for signals billing
     MAX_CUSTOM_IMAGES_PER_TEAM,
@@ -121,6 +122,7 @@ from products.tasks.backend.facade.profiles import (
     resolve_task_origin,
 )
 from products.tasks.backend.feature_flags import (
+    edit_messages_enabled,
     get_model_access_error,
     gitlab_tasks_enabled,
     own_subscription_cloud_enabled as own_subscription_cloud_enabled,
@@ -131,15 +133,40 @@ from products.tasks.backend.github_repository_access import (
     inaccessible_repositories_via_integration as _inaccessible_repositories_via_integration,
 )
 from products.tasks.backend.gitlab_repository_access import gitlab_repository_error
+from products.tasks.backend.logic.conversation_history import (
+    LOG_READ_EXECUTOR,
+    ConversationRun,
+    conversation_segments,
+    conversation_text,
+    read_conversation_history,
+    read_log_chunks,
+)
 from products.tasks.backend.logic.log_slice import (
     LogPart,
     LogPartSummary,
     log_entries,
+    log_part,
     slice_log_parts_from,
     slice_log_parts_tail,
     summarize_log_part,
     summary_from_json,
     summary_to_json,
+)
+from products.tasks.backend.logic.message_edit import (
+    EditedMessage,
+    HistorySegment,
+    LogCut,
+    cleared_after,
+    edited_message_at,
+    edited_message_content,
+    history_segments,
+    is_agent_command,
+    log_cut_from_state,
+    message_start,
+    position_from_end,
+    removed_message_count,
+    removed_turns_change_project,
+    turn_is_complete,
 )
 from products.tasks.backend.logic.model_access import InvalidModelAccess, resolve_model_access
 from products.tasks.backend.logic.services.gateway_model_pin import GATEWAY_PRODUCT_STATE_KEY, pinned_run_allows_model
@@ -261,8 +288,6 @@ if TYPE_CHECKING:
     from products.signals.backend.facade.self_driving import SelfDrivingQuotaGate
 
 logger = logging.getLogger(__name__)
-
-_TASK_LOG_READ_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="task-log-read")
 
 # --- Enum re-exports ---
 # Value types (not ORM models), safe to expose. External callers compare against the
@@ -419,6 +444,7 @@ __all__ = [
     "list_tasks",
     "list_workflow_last_runs",
     "pi_cloud_runtime_enabled",
+    "edit_messages_enabled",
     "gitlab_repository_error",
     "gitlab_tasks_enabled",
     "prepare_task_run_artifact_uploads",
@@ -434,6 +460,14 @@ __all__ = [
     "get_task_run_log_urls",
     "get_task_run_log_size",
     "read_task_run_log_content",
+    "read_task_run_conversation_log",
+    "read_task_run_conversation_history",
+    "get_task_run_conversation_log_sources",
+    "read_task_run_conversation_log_entries",
+    "conversation_text",
+    "ConversationRun",
+    "edit_task_run_message",
+    "preview_task_run_message_edit",
     "read_task_run_conversation_logs",
     "thread_view_of_log_content",
     "read_task_run_conversation_log_slice",
@@ -3238,6 +3272,8 @@ _PROTECTED_RUN_STATE_KEYS = frozenset(
         "snapshot_kind",
         "snapshot_mount_path",
         *SERVER_OWNED_RESUME_STATE_KEYS,
+        # Decides which part of the earlier history the run and its agent see.
+        EDIT_CUT_STATE_KEY,
         "workflow_id",
         "pending_dispatch",
         "cancel_requested_at",
@@ -5583,11 +5619,9 @@ def report_task_analysis_activity(
 
 
 def read_task_run_logs(run_id: str | UUID, task_id: str | UUID, team_id: int) -> str | None:
-    """Concatenated JSONL logs across the run's resume chain (oldest ancestor first)."""
-    log_urls = get_task_run_log_urls(run_id, task_id, team_id)
-    if log_urls is None:
-        return None
-    return read_task_run_log_content(log_urls)
+    """The run's conversation history as one JSONL document, oldest run first, with edit cuts applied."""
+    history = read_task_run_conversation_history(run_id, task_id, team_id)
+    return conversation_text(history) if history is not None else None
 
 
 _MARK_WATCHED_REDIS_TIMEOUT_SECONDS = 0.5
@@ -5659,15 +5693,81 @@ def thread_view_of_log_content(log_content: str) -> str:
     return "\n".join(lines)
 
 
-def read_task_run_conversation_logs(run_id: str | UUID, task_id: str | UUID, team_id: int) -> str | None:
+def _log_runs(run_ids: list[str], counts: list[int]) -> tuple[contracts.TaskRunLogRunDTO, ...]:
+    """Where each run's own log starts in the joined log, from the entry count of each run log in chain order."""
+    runs: list[contracts.TaskRunLogRunDTO] = []
+    start = 0
+    for run_id, count in zip(run_ids, counts):
+        runs.append(contracts.TaskRunLogRunDTO(run_id=run_id, start=start))
+        start += count
+    return tuple(runs)
+
+
+def read_task_run_conversation_log(
+    run_id: str | UUID, task_id: str | UUID, team_id: int
+) -> contracts.TaskRunConversationLogDTO | None:
+    """The full conversation log of a run, with where each run of its chain starts in it."""
     run = _get_visible_run(run_id, task_id, team_id)
     if run is None:
         return None
-    chain = run.get_history_chain()
-    if len(chain) < 2 or run.task.runtime != Task.Runtime.PI:
+    if run.task.runtime == Task.Runtime.PI:
+        return contracts.TaskRunConversationLogDTO(content=_read_pi_conversation_log(run.get_history_chain()))
+    history = read_conversation_history(conversation_segments(run))
+    return contracts.TaskRunConversationLogDTO(
+        content=conversation_text(history),
+        runs=tuple(
+            contracts.TaskRunLogRunDTO(run_id=str(conversation_run.run.id), start=conversation_run.start)
+            for conversation_run in history
+        ),
+    )
+
+
+def read_task_run_conversation_history(
+    run_id: str | UUID, task_id: str | UUID, team_id: int
+) -> tuple[ConversationRun, ...] | None:
+    """The run's conversation history with edit cuts applied: each kept run, oldest first, with the log entries the
+    history keeps from it and where they start. ``None`` if the run isn't found.
+
+    Read conversation content only through this, or through ``conversation_segments`` when a reader must check sizes
+    before it downloads. The resume chain itself still holds the turns and runs an edit removed.
+    """
+    run = _get_visible_run(run_id, task_id, team_id)
+    if run is None:
+        return None
+    return read_conversation_history(conversation_segments(run))
+
+
+def get_task_run_conversation_log_sources(
+    run_id: str | UUID, task_id: str | UUID, team_id: int
+) -> tuple[contracts.TaskRunLogSourceDTO, ...] | None:
+    """The run logs of the conversation history and how many entries it keeps from each, without reading them.
+    ``None`` if the run isn't found."""
+    run = _get_visible_run(run_id, task_id, team_id)
+    if run is None:
+        return None
+    return tuple(
+        contracts.TaskRunLogSourceDTO(log_url=segment.run.log_url, end=segment.end)
+        for segment in conversation_segments(run)
+    )
+
+
+def read_task_run_conversation_log_entries(sources: Sequence[contracts.TaskRunLogSourceDTO]) -> list[str]:
+    """The kept log entries of ``sources``, in order, so an entry's position is its index in the logs endpoint.
+    Storage-only: safe off the request thread."""
+    chunks = read_log_chunks([source.log_url for source in sources])
+    return [entry for source, chunk in zip(sources, chunks) for entry in log_entries(chunk)[: source.end]]
+
+
+def read_task_run_conversation_logs(run_id: str | UUID, task_id: str | UUID, team_id: int) -> str | None:
+    log = read_task_run_conversation_log(run_id, task_id, team_id)
+    return log.content if log is not None else None
+
+
+def _read_pi_conversation_log(chain: list[TaskRun]) -> str:
+    if len(chain) < 2:
         return read_task_run_log_content([ancestor.log_url for ancestor in chain])
 
-    contents = _TASK_LOG_READ_EXECUTOR.map(lambda ancestor: read_task_run_log_content([ancestor.log_url]), chain)
+    contents = LOG_READ_EXECUTOR.map(lambda ancestor: read_task_run_log_content([ancestor.log_url]), chain)
     parts: list[str] = []
     for ancestor, content in zip(chain, contents):
         marker = {
@@ -5735,7 +5835,7 @@ def _conversation_log_parts(log_urls: list[str]) -> list[LogPart]:
     if len(pairs) == 1:
         summaries = [_conversation_log_part_summary(*pairs[0])]
     else:
-        summaries = list(_TASK_LOG_READ_EXECUTOR.map(lambda pair: _conversation_log_part_summary(*pair), pairs))
+        summaries = list(LOG_READ_EXECUTOR.map(lambda pair: _conversation_log_part_summary(*pair), pairs))
     return [LogPart(summary=summary, entries=entries) for summary, entries in zip(summaries, loaders)]
 
 
@@ -5762,8 +5862,11 @@ def read_task_run_conversation_log_slice(
         if content is None:
             return None
         return contracts.TaskRunLogSliceDTO(content=content, offset=0, count=0, sliced=False)
-    chain = run.get_history_chain()
-    parts = _conversation_log_parts([ancestor.log_url for ancestor in chain])
+    segments = conversation_segments(run)
+    parts = _conversation_log_parts([segment.run.log_url for segment in segments])
+    parts = [
+        part if segment.end is None else _cut_log_part(part, segment.end) for segment, part in zip(segments, parts)
+    ]
     if start is not None:
         sliced = slice_log_parts_from(parts, start, tail_bytes)
     else:
@@ -5774,12 +5877,31 @@ def read_task_run_conversation_log_slice(
         count=sliced.count,
         preamble=sliced.preamble,
         turns_before=sliced.turns_before,
-        origin=str(chain[0].id),
+        origin=_history_origin(segments),
+        runs=_log_runs([str(segment.run.id) for segment in segments], [part.summary.count for part in parts]),
     )
 
 
+def _cut_log_part(part: LogPart, end: int) -> LogPart:
+    """The part with only its entries before ``end``. Its summary describes the full log, so it is built again."""
+    return log_part(part.entries()[:end])
+
+
+def _history_origin(segments: list[HistorySegment]) -> str:
+    """The run that names the history's indexes. An edit cut changes every index after it, so the newest run
+    with a cut names them, else the oldest run."""
+    for segment in reversed(segments):
+        if log_cut_from_state(segment.run.state) is not None:
+            return str(segment.run.id)
+    return str(segments[0].run.id)
+
+
 def get_task_run_log_urls(run_id: str | UUID, task_id: str | UUID, team_id: int) -> list[str] | None:
-    """Log URLs across the run's resume chain (oldest ancestor first). ``None`` if the run isn't found."""
+    """Log URLs across the run's resume chain (oldest ancestor first). ``None`` if the run isn't found.
+
+    The logs are raw, without edit cuts, so a reader of conversation content uses
+    ``read_task_run_conversation_history`` instead.
+    """
     run = _get_visible_run(run_id, task_id, team_id)
     if run is None:
         return None
@@ -5796,21 +5918,15 @@ def get_task_run_log_size(log_urls: list[str], *, strict: bool = False) -> int:
 
     if len(log_urls) == 1:
         return _size(log_urls[0])
-    return sum(_TASK_LOG_READ_EXECUTOR.map(_size, log_urls))
+    return sum(LOG_READ_EXECUTOR.map(_size, log_urls))
 
 
 def read_task_run_log_content(log_urls: list[str]) -> str:
     """Concatenated JSONL content for the given log URLs. Storage-only: safe off the request thread."""
-    from posthog.storage import object_storage  # noqa: PLC0415 — keep storage deps off the api import path
+    return _join_log_chunks(read_log_chunks(log_urls))
 
-    chunks: Iterable[str]
-    if len(log_urls) == 1:
-        chunks = [object_storage.read(log_urls[0], missing_ok=True) or ""]
-    else:
-        chunks = _TASK_LOG_READ_EXECUTOR.map(
-            lambda log_url: object_storage.read(log_url, missing_ok=True) or "", log_urls
-        )
 
+def _join_log_chunks(chunks: Iterable[str]) -> str:
     parts: list[str] = []
     for chunk in chunks:
         if chunk:
@@ -5932,7 +6048,7 @@ def _merge_by_timestamp(entries: list[dict], extra: list[dict]) -> list[dict]:
 def read_task_run_history(
     run_id: str | UUID, task_id: str | UUID, team_id: int, *, max_bytes: int
 ) -> list[dict] | None:
-    """Every frame of the conversation across the run's resume chain, oldest first.
+    """Every frame of the conversation across the run's resume chain, oldest first, with edit cuts applied.
 
     The logs hold every run, and the run's live stream adds what its log has not caught up with
     yet. The agent stamps one event id in both stores, so a stream entry the logs already cover is
@@ -5946,7 +6062,8 @@ def read_task_run_history(
     run = _get_visible_run(run_id, task_id, team_id)
     if run is None:
         return []
-    log_urls = [ancestor.log_url for ancestor in run.get_resume_chain()]
+    segments = conversation_segments(run)
+    log_urls = [segment.run.log_url for segment in segments]
     from products.tasks.backend.logic.stream.redis_stream import (  # noqa: PLC0415 — keep redis off the api import path
         TASK_RUN_STREAM_MAX_LENGTH,
     )
@@ -5960,19 +6077,18 @@ def read_task_run_history(
     )
     if log_urls and get_task_run_log_size(log_urls) > max_bytes:
         return None
+    history = read_conversation_history(segments)
     if stream_is_whole_run:
-        earlier_entries = (
-            list(parse_task_run_log_entries(read_task_run_log_content(log_urls[:-1]))) if log_urls[:-1] else []
-        )
+        earlier_entries = list(parse_task_run_log_entries(conversation_text(history[:-1])))
         # A server notification can reach the log after its live write failed or was skipped for want of a watcher.
         streamed = {_server_notification_key(entry) for entry in stream_entries}
         persisted_only = [
             entry
-            for entry in parse_task_run_log_entries(read_task_run_log_content(log_urls[-1:]))
+            for entry in parse_task_run_log_entries(conversation_text(history[-1:]))
             if (key := _server_notification_key(entry)) is not None and key not in streamed
         ]
         return [*earlier_entries, *_merge_by_timestamp(stream_entries, persisted_only)]
-    log_entries = list(parse_task_run_log_entries(read_task_run_log_content(log_urls))) if log_urls else []
+    log_entries = list(parse_task_run_log_entries(conversation_text(history)))
     if not any(entry.get("event_id") for entry in stream_entries):
         # Without ids the backlog index matches nothing, so the log's catch-up of the stream is cut by position.
         stream_entries = stream_entries[_overlap_with_log_tail(log_entries, stream_entries) :]
@@ -10025,7 +10141,7 @@ def _branches_worked_on(run: TaskRun) -> set[str]:
     return branches
 
 
-def _active_session_cap_refusal(task: Task) -> str | None:
+def _active_session_cap_refusal(task: Task, *, exclude_run_id: str | UUID | None = None) -> str | None:
     from products.tasks.backend.logic.services.warm import (
         SandboxWarmer,  # noqa: PLC0415 — keep warming deps off the api import path
     )
@@ -10037,6 +10153,7 @@ def _active_session_cap_refusal(task: Task) -> str | None:
         task.origin_product,
         organization_id=task.team.organization_id,
         created_by_id=task.created_by_id,
+        exclude_run_id=exclude_run_id,
         signal_report_id=task.signal_report_id,
         task_id=task.id,
     )
@@ -10056,11 +10173,16 @@ def run_task(
     pipeline_rerun: bool = False,
     free_trial_enabled: bool | None = None,
     only_if_no_runs: bool = False,
+    edit_cut: LogCut | None = None,
+    carried_artifacts: Sequence[dict] = (),
 ) -> contracts.TaskRunResult | None:
     """Return None for an inaccessible task, otherwise return its refreshed detail or a structured error.
 
     The caller applies the usage gate. Only server-requested Signals research may set pipeline_rerun.
     With only_if_no_runs, the task lock prevents another first run, after any report admission lock.
+    With edit_cut, the run resumes cold from the history before that address, so it never reuses a warm run
+    or a snapshot, which hold the turns after it. carried_artifacts are manifest entries of earlier runs that
+    the pending message sends again; the run gets its own copy of each.
     """
     from products.signals.backend.facade.report_tasks import (  # noqa: PLC0415 — cross-product read kept off the api import path
         enforce_report_implementation_rerun_cap,
@@ -10102,7 +10224,10 @@ def run_task(
             error=contracts.TaskValidationError(kind="detail", detail=REPORT_WARM_RUN_NOT_ACTIVATED)
         )
     if not validated_data.get("scheduled_at"):
-        cap_detail = _active_session_cap_refusal(task)
+        # An edit's successor takes the place of the run it ends, which is still live while it winds down.
+        cap_detail = _active_session_cap_refusal(
+            task, exclude_run_id=validated_data.get("resume_from_run_id") if edit_cut else None
+        )
         if cap_detail is not None:
             return contracts.TaskRunResult(
                 error=contracts.TaskValidationError(kind="detail", detail=cap_detail, code=ACTIVE_SESSION_CAP_CODE)
@@ -10241,6 +10366,7 @@ def run_task(
     warm_run = (
         None
         if pipeline_rerun
+        or edit_cut is not None
         or scheduled_at is not None
         or run_source == RunSource.AGENT
         or validated_data.get("client_platform") == "mobile"
@@ -10378,9 +10504,12 @@ def run_task(
     extra_state: dict | None = None
     if pending_user_message is not None and not is_pi_task:
         extra_state = {"pending_user_message": pending_user_message}
-    if pending_user_artifact_ids and not is_pi_task:
+    carried_artifact_ids = [str(entry["id"]) for entry in carried_artifacts]
+    if (pending_user_artifact_ids or carried_artifact_ids) and not is_pi_task:
         extra_state = extra_state or {}
-        extra_state["pending_user_artifact_ids"] = pending_user_artifact_ids
+        extra_state["pending_user_artifact_ids"] = list(
+            dict.fromkeys([*pending_user_artifact_ids, *carried_artifact_ids])
+        )
     for key, value in (
         ("client_platform", validated_data.get("client_platform")),
         ("initial_permission_mode", initial_permission_mode),
@@ -10407,7 +10536,10 @@ def run_task(
             extra_state[PRIOR_RUN_TAGS_STATE_KEY] = previous_run.task_tags
         if not is_pi_task:
             extra_state["resume_from_run_id"] = str(resume_from_run_id)
-            extra_state.update(prev_state.resume_snapshot_carry_state())
+            if edit_cut is not None:
+                extra_state[EDIT_CUT_STATE_KEY] = edit_cut.to_state()
+            else:
+                extra_state.update(prev_state.resume_snapshot_carry_state())
             if previous_is_import_run:
                 extra_state["resume_from_import_run"] = True
 
@@ -10699,6 +10831,16 @@ def run_task(
             task_run, task, staged_artifacts=staged_artifacts, artifact_ids=pending_user_artifact_ids
         )
 
+    if carried_artifacts and not is_pi_task:
+        manifest = list(task_run.artifacts or [])
+        for entry in carried_artifacts:
+            storage_path = str(entry["storage_path"])
+            if _find_artifact_manifest_entry(manifest, str(entry["id"]), storage_path):
+                continue
+            tag_task_artifact(storage_path, ttl_days=RUN_ARTIFACT_TTL_DAYS, team_id=task.team_id)
+            manifest.append(dict(entry))
+        _save_artifact_manifest(task_run, manifest)
+
     if github_user_token and pr_authorship_mode == PrAuthorshipMode.USER:
         cache_github_user_token(str(task_run.id), github_user_token)
 
@@ -10734,6 +10876,248 @@ def run_task(
         logger.exception("Failed to hydrate task %s after starting run %s", task.id, task_run.id)
         task_detail = _task_detail_to_dto(task, latest_run=task_run, include_latest_run_log_url=False)
     return contracts.TaskRunResult(task=task_detail, run_error=run_error, run_id=task_run.id)
+
+
+def _is_idle_warm_run(run: TaskRun) -> bool:
+    state = run.state or {}
+    return state.get("prewarmed") is True and state.get("await_user_message") is True
+
+
+def _cancel_for_edit(
+    run: TaskRun, task: Task, team_id: int, user_id: int, *, only_if_awaiting_first_message: bool = False
+) -> str:
+    from products.tasks.backend.facade.cancellation import (  # noqa: PLC0415 — cancellation imports this module
+        cancel_task_run,
+    )
+
+    outcome, _ = cancel_task_run(
+        run.id,
+        task.id,
+        team_id,
+        reason="A message in this chat was edited",
+        source="message_edit",
+        requested_by_user_id=user_id,
+        requested_by_distinct_id=User.objects.filter(id=user_id).values_list("distinct_id", flat=True).first(),
+        only_if_awaiting_first_message=only_if_awaiting_first_message,
+    )
+    return outcome
+
+
+def _release_idle_warm_runs(runs: Sequence[TaskRun], task: Task, team_id: int, user_id: int) -> bool:
+    """Hand back warm runs that idle for the next message of a history an edit replaces. ``False`` when one
+    of them took a message first, so the conversation moved on."""
+    for warm_run in runs:
+        outcome = _cancel_for_edit(warm_run, task, team_id, user_id, only_if_awaiting_first_message=True)
+        if outcome == "already_activated":
+            return False
+        if outcome == "unavailable":
+            # The successor becomes the task's latest run, so the warm run is no longer reused, and it stops
+            # itself once its idle timeout passes.
+            logger.warning("Could not release warm run %s after a message edit", warm_run.id)
+    return True
+
+
+@frozen
+class _EditAddress:
+    """A checked edit address: the user message there and the history a read keeps from its run onwards."""
+
+    chain: list[TaskRun]
+    segment: HistorySegment
+    message: EditedMessage
+    # The entries a history read keeps, for the message's run and each run after it, in order.
+    kept_entries: list[list[str]]
+
+
+def _removed_turns_change_project(address: _EditAddress, index: int) -> bool:
+    from posthog.mcp_tool_definitions import (  # noqa: PLC0415 — reads the tool catalogue files on first use
+        get_mcp_tool_definitions,
+    )
+
+    read_only = {name for name, definition in get_mcp_tool_definitions().items() if definition.read_only}
+    return removed_turns_change_project(address.kept_entries, index, read_only)
+
+
+# Event names pinned for analytics: renaming them breaks dashboards. The frontend captures the cancel event.
+MESSAGE_EDIT_STARTED_EVENT = "posthog_ai_message_edit_started"
+MESSAGE_EDIT_SAVED_EVENT = "posthog_ai_message_edit_saved"
+
+
+def _capture_message_edit(
+    event: str, run: TaskRun, user_id: int, address: _EditAddress, index: int, *, changes_project: bool
+) -> None:
+    """Record an edit for usage analytics. Counts and flags only: never the message text or its context."""
+    try:
+        distinct_id = User.objects.filter(id=user_id).values_list("distinct_id", flat=True).first()
+        posthoganalytics.capture(
+            distinct_id=str(distinct_id or run.team.uuid),
+            event=event,
+            properties={
+                "task_id": str(run.task_id),
+                "run_id": str(run.id),
+                "removed_message_count": removed_message_count(address.kept_entries, index),
+                "removed_turns_change_project": changes_project,
+                "position_from_end": position_from_end(address.kept_entries, index),
+            },
+            groups=groups(team=run.team),
+        )
+    except Exception as e:
+        logger.warning("Could not capture %s for run %s: %s", event, run.id, e)
+
+
+def _edit_address(run: TaskRun, *, message_run_id: str, index: int, original_text: str) -> _EditAddress | None:
+    """The user message at an address in ``run``'s conversation, or ``None`` when the address no longer points at
+    a user message with ``original_text``, so the conversation changed after the client loaded it."""
+    from posthog.storage import object_storage  # noqa: PLC0415 — keep storage deps off the api import path
+
+    chain = run.get_history_chain()
+    segments = history_segments(chain)
+    position = next(
+        (position for position, segment in enumerate(segments) if str(segment.run.id) == message_run_id), None
+    )
+    if position is None:
+        return None
+    segment = segments[position]
+    if segment.end is not None and index >= segment.end:
+        return None
+    entries = log_entries(object_storage.read(segment.run.log_url, missing_ok=True) or "")
+    message = edited_message_at(entries, index)
+    if message is None or message.text != original_text.strip():
+        return None
+    later_entries = [
+        log_entries(object_storage.read(later.run.log_url, missing_ok=True) or "")[: later.end]
+        for later in segments[position + 1 :]
+    ]
+    return _EditAddress(
+        chain=chain, segment=segment, message=message, kept_entries=[entries[: segment.end], *later_entries]
+    )
+
+
+def preview_task_run_message_edit(
+    task_id: str | UUID,
+    run_id: str | UUID,
+    team_id: int,
+    user_id: int,
+    *,
+    message_run_id: str,
+    index: int,
+    original_text: str,
+) -> contracts.TaskRunMessageEditPreview | None:
+    """How many messages saving an edit at an address would remove, with the same ownership and address checks as
+    ``edit_task_run_message``. Reads only. ``None`` when the task or run is not visible."""
+    Refusal = contracts.TaskRunMessageEditRefusal
+    task = _visible_task_qs(team_id, user_id, for_control=True).filter(id=task_id).first()
+    if task is None:
+        return None
+    run = task.runs.filter(id=run_id, team_id=team_id).first()
+    if run is None:
+        return None
+    if task.created_by_id != user_id:
+        return contracts.TaskRunMessageEditPreview(refusal=Refusal.NOT_TASK_CREATOR)
+    if task.runtime == Task.Runtime.PI:
+        return contracts.TaskRunMessageEditPreview(refusal=Refusal.UNSUPPORTED_RUNTIME)
+    address = _edit_address(run, message_run_id=message_run_id, index=index, original_text=original_text)
+    if address is None:
+        return contracts.TaskRunMessageEditPreview(refusal=Refusal.CONVERSATION_CHANGED)
+    changes_project = _removed_turns_change_project(address, index)
+    # The client asks for the preview once, as the editor opens, so this is where an edit starts.
+    _capture_message_edit(MESSAGE_EDIT_STARTED_EVENT, run, user_id, address, index, changes_project=changes_project)
+    return contracts.TaskRunMessageEditPreview(
+        removed_message_count=removed_message_count(address.kept_entries, index),
+        removed_turns_change_project=changes_project,
+    )
+
+
+def edit_task_run_message(
+    task_id: str | UUID,
+    run_id: str | UUID,
+    team_id: int,
+    user_id: int,
+    *,
+    message_run_id: str,
+    index: int,
+    original_text: str,
+    text: str,
+) -> contracts.TaskRunMessageEditResult | None:
+    """Start a successor of a finished run that answers ``text`` in place of the user message at an address.
+
+    The address is the message's run and its index in that run's own log. The successor's history ends before
+    the message, and its pending message is ``text`` with the original's context blocks and permission mode.
+    A warm run idling for the next message was warmed for the history the edit drops, so the edit hands it
+    back before the successor starts. A live run whose turn is complete ends first too, because its agent
+    holds the removed turns in memory. Every check runs before either, so a refused edit writes nothing.
+    ``None`` when the task or run is not visible.
+    """
+
+    Refusal = contracts.TaskRunMessageEditRefusal
+    task = _visible_task_qs(team_id, user_id, for_control=True).filter(id=task_id).first()
+    if task is None:
+        return None
+    run = task.runs.filter(id=run_id, team_id=team_id).first()
+    if run is None:
+        return None
+    if task.created_by_id != user_id:
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.NOT_TASK_CREATOR)
+    if task.runtime == Task.Runtime.PI:
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.UNSUPPORTED_RUNTIME)
+    # Slack shows the replies a task posted there, and an edit would leave them answering messages that are gone.
+    if task.origin_product == Task.OriginProduct.SLACK:
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.SLACK_TASK)
+    # A live run can be ended for an edit only between turns, once nothing is on its way to the agent.
+    live = not run.is_terminal
+    if live and (run.environment != TaskRun.Environment.CLOUD or run.has_pending_followup_messages):
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.RUN_ACTIVE)
+    # A warm successor idling for the next message holds no turns, so it does not change the conversation.
+    newer_runs = list(task.runs.filter(team_id=team_id, created_at__gt=run.created_at).only("id", "state"))
+    if not all(_is_idle_warm_run(newer_run) for newer_run in newer_runs):
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.CONVERSATION_CHANGED)
+    address = _edit_address(run, message_run_id=message_run_id, index=index, original_text=original_text)
+    if address is None:
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.CONVERSATION_CHANGED)
+    message, segment, chain = address.message, address.segment, address.chain
+    if is_agent_command(message.text):
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.AGENT_COMMAND)
+    if cleared_after(address.kept_entries, index):
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.BEFORE_CLEAR)
+    if live:
+        # The run is the chain's last segment, kept whole, since nothing cuts it.
+        if not turn_is_complete(address.kept_entries[-1]):
+            return contracts.TaskRunMessageEditResult(refusal=Refusal.RUN_ACTIVE)
+
+    validated_data: dict[str, Any] = {
+        "resume_from_run_id": run.id,
+        "pending_user_message": edited_message_content(message, text.strip()),
+        "mode": "interactive",
+    }
+    mode = message.mode or (segment.run.state or {}).get("initial_permission_mode")
+    if mode in ALL_INITIAL_PERMISSION_MODE_CHOICES:
+        validated_data["initial_permission_mode"] = mode
+    # The agent reads a file only from its own run's manifest, so the successor gets a copy of each entry.
+    manifests = {str(chain_run.id): chain_run.artifacts or [] for chain_run in chain}
+    carried_artifacts = [
+        entry
+        for artifact in message.artifacts
+        for entry in manifests.get(artifact.run_id, [])
+        if entry.get("id") == artifact.artifact_id and entry.get("storage_path")
+    ]
+    if newer_runs and not _release_idle_warm_runs(newer_runs, task, team_id, user_id):
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.CONVERSATION_CHANGED)
+    # The live agent holds the removed turns in memory, so it ends, and the successor resumes cold.
+    if live and _cancel_for_edit(run, task, team_id, user_id) not in ("accepted", "already_terminal"):
+        return contracts.TaskRunMessageEditResult(refusal=Refusal.RUN_END_FAILED)
+    result = run_task(
+        task.id,
+        team_id,
+        user_id,
+        validated_data=validated_data,
+        edit_cut=LogCut(run_id=message_run_id, index=message_start(address.kept_entries[0], index)),
+        carried_artifacts=carried_artifacts,
+    )
+    if result is None:
+        return None
+    changes_project = _removed_turns_change_project(address, index)
+    if result.error is None:
+        _capture_message_edit(MESSAGE_EDIT_SAVED_EVENT, run, user_id, address, index, changes_project=changes_project)
+    return contracts.TaskRunMessageEditResult(run=result, removed_turns_change_project=changes_project)
 
 
 # --- Task presence beacons ---

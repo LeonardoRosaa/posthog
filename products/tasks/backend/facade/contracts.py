@@ -627,6 +627,41 @@ class TaskRunResult:
     run_id: UUID | None = None
 
 
+class TaskRunMessageEditRefusal(StrEnum):
+    """Why an edit of a sent message created no run."""
+
+    NOT_TASK_CREATOR = "not_task_creator"
+    RUN_ACTIVE = "run_active"
+    CONVERSATION_CHANGED = "conversation_changed"
+    UNSUPPORTED_RUNTIME = "unsupported_runtime"
+    RUN_END_FAILED = "run_end_failed"
+    BEFORE_CLEAR = "before_clear"
+    AGENT_COMMAND = "agent_command"
+    SLACK_TASK = "slack_task"
+
+
+@dataclass(frozen=True)
+class TaskRunMessageEditResult:
+    """Outcome of editing a sent message. Exactly one of ``refusal`` / ``run`` is set: ``run`` is the outcome of
+    starting the successor run, which can still carry a ``TaskRunResult.error``."""
+
+    refusal: TaskRunMessageEditRefusal | None = None
+    run: TaskRunResult | None = None
+    # Whether the removed turns made PostHog tool calls that change the user's project, the preview's value again.
+    removed_turns_change_project: bool = False
+
+
+@dataclass(frozen=True)
+class TaskRunMessageEditPreview:
+    """What saving an edit would do, without starting a run. Exactly one of ``refusal`` / ``removed_message_count``
+    is set: the count is the user and assistant messages after the edited one that the edit removes."""
+
+    refusal: TaskRunMessageEditRefusal | None = None
+    removed_message_count: int | None = None
+    # Whether the removed turns made PostHog tool calls that change the user's project. Those changes stay.
+    removed_turns_change_project: bool = False
+
+
 @dataclass(frozen=True)
 class StagedArtifactPreparedDTO:
     """One prepared staged upload, mirroring ``TaskStagedArtifactPrepareUploadResponseSerializer``."""
@@ -812,15 +847,44 @@ class TaskRunCreateResult:
 
 
 @dataclass(frozen=True)
+class TaskRunLogRunDTO:
+    """One run of a resume chain and the index in the chain's joined log where that run's own log starts.
+
+    An entry at chain index ``i`` belongs to the last run whose ``start`` is at most ``i``, at index
+    ``i - start`` in that run's log. That run-local index never changes, because a run log is append-only.
+    """
+
+    run_id: str
+    start: int
+
+
+@dataclass(frozen=True)
+class TaskRunLogSourceDTO:
+    """One run log of a conversation history. ``end`` is how many of its entries the history keeps, or ``None``
+    for all of them."""
+
+    log_url: str
+    end: int | None = None
+
+
+@dataclass(frozen=True)
+class TaskRunConversationLogDTO:
+    """A run's full conversation log. ``runs`` is empty for a log whose indexes change as the chain grows (Pi)."""
+
+    content: str
+    runs: tuple[TaskRunLogRunDTO, ...] = ()
+
+
+@dataclass(frozen=True)
 class TaskRunLogSliceDTO:
     """Part of a run's conversation log.
 
     ``content`` is JSONL. ``offset`` is the index in the full log of the first entry after the
     ``preamble`` entries, ``count`` is the number of entries in the full log, and ``turns_before`` is the
     number of user turns that start before ``offset``. ``origin`` is the id of the first run in the chain: the
-    chain keeps a limited number of runs, so indexes hold only while the origin stays the same. ``sliced`` is
-    false when the run's log cannot be read in parts, so ``content`` is the full log and the other fields carry
-    no index.
+    chain keeps a limited number of runs, so indexes hold only while the origin stays the same. ``runs`` says
+    where each run's own log starts in the full log. ``sliced`` is false when the run's log cannot be read in
+    parts, so ``content`` is the full log and the other fields carry no index.
     """
 
     content: str
@@ -830,6 +894,7 @@ class TaskRunLogSliceDTO:
     turns_before: int = 0
     origin: str = ""
     sliced: bool = True
+    runs: tuple[TaskRunLogRunDTO, ...] = ()
 
 
 @dataclass(frozen=True)
