@@ -15,6 +15,7 @@ import type {
     WebPushConfigApi,
     WebPushSubscriptionApi,
     WebPushSubscriptionCreateApi,
+    WebPushUnsubscribeApi,
 } from './api.schemas'
 
 export const getNotificationsListUrl = (projectId: string, params?: NotificationsListParams) => {
@@ -207,5 +208,25 @@ export const webPushSubscriptionsConfigRetrieve = async (options?: RequestInit):
     return apiMutator<WebPushConfigApi>(getWebPushSubscriptionsConfigRetrieveUrl(), {
         ...options,
         method: 'GET',
+    })
+}
+
+export const getWebPushSubscriptionsUnsubscribeCreateUrl = () => {
+    return `/api/web_push_subscriptions/unsubscribe/`
+}
+
+/**
+ * Removes the signed-in user's subscription for this browser, for example when they log out. Succeeds when there is nothing to remove, so it is safe to call more than once.
+ * @summary Stop Web Push notifications on this browser
+ */
+export const webPushSubscriptionsUnsubscribeCreate = async (
+    webPushUnsubscribeApi: WebPushUnsubscribeApi,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getWebPushSubscriptionsUnsubscribeCreateUrl(), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(webPushUnsubscribeApi),
     })
 }
