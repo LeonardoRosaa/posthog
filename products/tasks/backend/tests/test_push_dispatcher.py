@@ -6,7 +6,7 @@ import time_machine
 from unittest.mock import Mock, patch
 
 from django.db import InterfaceError, OperationalError, transaction
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from parameterized import parameterized
@@ -19,6 +19,7 @@ from posthog.push_notifications import mobile_push_delivery_allowed
 from posthog.tasks.push_notifications import send_user_push
 
 from products.access_control.backend.models.access_control import AccessControl
+from products.notifications.backend.facade.api import register_web_push_subscription
 from products.notifications.backend.facade.testing import stored_notifications_for_team
 from products.posthog_ai.backend.models.assistant import Conversation
 from products.signals.backend.models import SignalReport
@@ -589,6 +590,7 @@ def _flags_on(*disabled: str):
     return patch("posthoganalytics.feature_enabled", side_effect=feature_enabled)
 
 
+@override_settings(WEB_PUSH_VAPID_PRIVATE_KEY="test-private-key", WEB_PUSH_VAPID_PUBLIC_KEY="test-public-key")
 class TestPostHogAIChatNotifications(TestCase):
     def setUp(self) -> None:
         get_tasks_cache().clear()
@@ -611,12 +613,21 @@ class TestPostHogAIChatNotifications(TestCase):
             agent_runtime=Conversation.AgentRuntime.SANDBOX,
             task=self.task,
         )
+        register_web_push_subscription(
+            self.user.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/chat-browser",
+            p256dh="browser-key",
+            auth="browser-auth",
+            user_agent="",
+        )
+        self.web_pushes: list[dict] = []
 
-    def _notify(self, trigger: str, *, disabled_flags: tuple[str, ...] = ()) -> list:
+    def _notify(self, trigger: str, *, disabled_flags: tuple[str, ...] = (), request_id: str = "request-1") -> list:
         with (
             _flags_on(*disabled_flags),
             patch("posthoganalytics.capture") as capture,
             patch("products.tasks.backend.push_dispatcher.send_user_push.delay"),
+            patch("products.notifications.backend.tasks.tasks.send_web_push_task.delay") as web_push,
             self.captureOnCommitCallbacks(execute=True),
         ):
             if trigger == "turn_completed":
@@ -631,6 +642,9 @@ class TestPostHogAIChatNotifications(TestCase):
                 notify_task_run_completed(self.task_run)
             elif trigger == "cancelled":
                 notify_task_run_cancelled(self.task_run)
+            elif trigger == "permission_request":
+                dispatch_awaiting_input(self.task_run, request_id=request_id)
+        self.web_pushes += [{"user_id": c.args[0], **c.kwargs} for c in web_push.call_args_list]
         self.sent_events = [
             c.kwargs for c in capture.call_args_list if c.kwargs.get("event") == "posthog ai notification sent"
         ]
@@ -643,22 +657,47 @@ class TestPostHogAIChatNotifications(TestCase):
             ("awaiting", "needs_input", "PostHog AI needs your input"),
         ]
     )
-    def test_creator_gets_a_bell_entry_with_generic_text(self, trigger, kind, title):
+    def test_creator_gets_a_bell_entry_and_a_web_push_with_generic_text(self, trigger, kind, title):
         [notification] = self._notify(trigger)
 
+        chat_url = f"/project/{self.team.id}/ai?chat={self.conversation.id}"
         self.assertEqual(notification.notification_type, "posthog_ai_chat")
         self.assertEqual(notification.title, title)
         self.assertEqual(notification.resolved_user_ids, [self.user.id])
-        self.assertEqual(notification.source_url, f"/project/{self.team.id}/ai?chat={self.conversation.id}")
+        self.assertEqual(notification.source_url, chat_url)
         self.assertNotIn("Private chat title", notification.title + notification.body)
-        [sent] = self.sent_events
-        self.assertEqual(sent["distinct_id"], self.user.distinct_id)
-        self.assertEqual(sent["properties"]["kind"], kind)
-        self.assertEqual(sent["properties"]["channel"], "in_app")
+        [push] = self.web_pushes
+        self.assertEqual(
+            push,
+            {
+                "user_id": self.user.id,
+                "title": title,
+                "body": notification.body,
+                "url": chat_url,
+                "source": "posthog_ai_chat",
+                "tag": str(self.conversation.id),
+                "data": {"kind": kind},
+                "topic": self.conversation.id.hex,
+            },
+        )
+        self.assertEqual(
+            sorted((e["distinct_id"], e["properties"]["kind"], e["properties"]["channel"]) for e in self.sent_events),
+            [(self.user.distinct_id, kind, "in_app"), (self.user.distinct_id, kind, "web_push")],
+        )
 
     @parameterized.expand([("completed",), ("cancelled",), ("user_stopped",)])
     def test_run_level_and_user_stopped_events_create_nothing(self, trigger):
         self.assertEqual(self._notify(trigger), [])
+        self.assertEqual(self.web_pushes, [])
+
+    def test_a_replayed_permission_request_notifies_once(self):
+        with time_machine.travel("2026-11-29T12:00:00Z", tick=False) as clock:
+            self._notify("permission_request")
+            clock.shift(31)
+            notifications = self._notify("permission_request")
+
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(len(self.web_pushes), 1)
 
     def test_langgraph_chat_creates_nothing(self):
         self.conversation.agent_runtime = Conversation.AgentRuntime.LANGGRAPH
@@ -702,11 +741,12 @@ class TestPostHogAIChatNotifications(TestCase):
             )
         else:
             OrganizationMembership.objects.filter(user=self.user).delete()
-        labels = {"kind": "turn_completed", "channel": "in_app", "outcome": outcome}
+        labels = {"kind": "turn_completed", "channel": "web_push", "outcome": outcome}
         before = REGISTRY.get_sample_value("posthog_tasks_web_notification_outcomes_total", labels) or 0.0
 
         self.assertEqual(self._notify("turn_completed", disabled_flags=disabled_flags), [])
 
+        self.assertEqual(self.web_pushes, [])
         after = REGISTRY.get_sample_value("posthog_tasks_web_notification_outcomes_total", labels) or 0.0
         self.assertEqual(after, before + 1)
 
