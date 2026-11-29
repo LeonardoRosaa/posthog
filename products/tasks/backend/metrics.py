@@ -462,6 +462,13 @@ PUSH_DISPATCHER_OUTCOMES_TOTAL = Counter(
     labelnames=["kind", "outcome"],
 )
 
+# The web counterpart of PUSH_DISPATCHER_OUTCOMES_TOTAL. channel is in_app (the bell) or web_push.
+WEB_NOTIFICATION_OUTCOMES_TOTAL = Counter(
+    "posthog_tasks_web_notification_outcomes_total",
+    "PostHog AI chat notification decisions for web channels",
+    labelnames=["kind", "channel", "outcome"],
+)
+
 # reason is one of: created, replayed, gate_blocked, rate_capped, team_rate_capped,
 # limit_reached, owner_ineligible, a fixed, code-defined set, safe as a label.
 WORKFLOW_TASK_CREATE_TOTAL = Counter(

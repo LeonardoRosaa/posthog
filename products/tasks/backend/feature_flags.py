@@ -14,6 +14,7 @@ from products.tasks.backend.constants import (
     MCP_EXEC_SKILLS_FEATURE_FLAG,
     OWN_SUBSCRIPTION_CLOUD_FEATURE_FLAGS,
     PI_CLOUD_RUNTIME_FEATURE_FLAG,
+    POSTHOG_AI_WEB_NOTIFICATIONS_FEATURE_FLAG,
     PROMPT_MODEL_SWITCH_FEATURE_FLAG,
     get_required_model_flag,
 )
@@ -71,6 +72,27 @@ def is_dev_stack_image_bake_enabled() -> bool:
         )
     except Exception:
         logger.exception("dev_stack_image_bake_flag_check_failed")
+        return False
+
+
+def posthog_ai_web_notifications_enabled(user: "User", team: "Team") -> bool:
+    """Whether `user` gets PostHog AI chat notifications on the web. Fail-closed on a flag-service error."""
+    try:
+        return bool(
+            posthoganalytics.feature_enabled(
+                POSTHOG_AI_WEB_NOTIFICATIONS_FEATURE_FLAG,
+                str(user.distinct_id),
+                groups={"organization": str(team.organization_id), "project": str(team.id)},
+                group_properties={
+                    "organization": {"id": str(team.organization_id)},
+                    "project": {"id": str(team.id)},
+                },
+                only_evaluate_locally=False,
+                send_feature_flag_events=False,
+            )
+        )
+    except Exception:
+        logger.exception("posthog_ai_web_notifications_flag_check_failed")
         return False
 
 

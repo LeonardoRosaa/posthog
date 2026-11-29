@@ -73,6 +73,7 @@ class Notifications(TypedDict, total=False):
     mobile_push_report_pr_ready_enabled: bool
     mobile_push_report_pr_outcomes_enabled: bool
     mobile_push_snooze_enabled: bool
+    posthog_ai_web_notifications_enabled: bool  # In-app bell and browser notifications for PostHog AI chats
     project_weekly_digest_disabled: dict[str, Any]  # Maps project ID to disabled status, str is the team_id as a string
     all_weekly_digest_disabled: bool
     data_pipeline_error_threshold: (
@@ -122,6 +123,7 @@ NOTIFICATION_DEFAULTS: Notifications = {
     "mobile_push_report_pr_ready_enabled": True,
     "mobile_push_report_pr_outcomes_enabled": True,
     "mobile_push_snooze_enabled": True,
+    "posthog_ai_web_notifications_enabled": True,
     "project_weekly_digest_disabled": {},  # Empty dict by default - no projects disabled
     "all_weekly_digest_disabled": False,  # Weekly digests enabled by default
     "data_pipeline_error_threshold": 0.01,  # Default: notify when failure rate exceeds 1%

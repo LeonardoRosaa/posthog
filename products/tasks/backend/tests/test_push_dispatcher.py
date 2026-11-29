@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from datetime import timedelta
 from uuid import uuid4
 
 import time_machine
@@ -6,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from django.db import InterfaceError, OperationalError, transaction
 from django.test import TestCase
+from django.utils import timezone
 
 from parameterized import parameterized
 from prometheus_client import REGISTRY
@@ -17,11 +19,13 @@ from posthog.push_notifications import mobile_push_delivery_allowed
 from posthog.tasks.push_notifications import send_user_push
 
 from products.access_control.backend.models.access_control import AccessControl
+from products.notifications.backend.facade.testing import stored_notifications_for_team
+from products.posthog_ai.backend.models.assistant import Conversation
 from products.signals.backend.models import SignalReport
 from products.signals.backend.task_run_artefacts import append_task_run_artefact
 from products.tasks.backend.awaiting_input import dispatch_awaiting_input
 from products.tasks.backend.mobile_push import mobile_push_user_ids, record_mobile_pickup
-from products.tasks.backend.models import Task, TaskRun
+from products.tasks.backend.models import Task, TaskPresence, TaskRun
 from products.tasks.backend.push_dispatcher import (
     notify_task_handoff,
     notify_task_pull_request_outcome,
@@ -32,6 +36,7 @@ from products.tasks.backend.push_dispatcher import (
     notify_task_run_turn_completed,
 )
 from products.tasks.backend.redis import get_tasks_cache
+from products.tasks.backend.turn_completed import dispatch_turn_completed
 
 
 # The Celery dispatch is deferred via transaction.on_commit, which never fires
@@ -575,3 +580,141 @@ class TestPushDispatcher(TestCase):
         mock_send.assert_called_once()
         after = REGISTRY.get_sample_value("posthog_push_delivery_outcomes_total", labels) or 0.0
         self.assertEqual(after, before + 1)
+
+
+def _flags_on(*disabled: str):
+    def feature_enabled(flag: str, *_args, **_kwargs) -> bool:
+        return flag in {"real-time-notifications", "posthog-ai-web-notifications"} - set(disabled)
+
+    return patch("posthoganalytics.feature_enabled", side_effect=feature_enabled)
+
+
+class TestPostHogAIChatNotifications(TestCase):
+    def setUp(self) -> None:
+        get_tasks_cache().clear()
+        self.organization = Organization.objects.create(name="Test Org")
+        self.team = Team.objects.create(organization=self.organization, name="Test Team")
+        self.user = User.objects.create_user(email="chat@example.com", first_name="Chat", password="password")
+        OrganizationMembership.objects.create(user=self.user, organization=self.organization)
+        self.task = Task.objects.create(
+            team=self.team,
+            title="Private chat title",
+            description="desc",
+            origin_product=Task.OriginProduct.POSTHOG_AI,
+            created_by=self.user,
+        )
+        self.task_run = TaskRun.objects.create(task=self.task, team=self.team, state={"mode": "interactive"})
+        self.conversation = Conversation.objects.create(
+            user=self.user,
+            team=self.team,
+            type=Conversation.Type.ASSISTANT,
+            agent_runtime=Conversation.AgentRuntime.SANDBOX,
+            task=self.task,
+        )
+
+    def _notify(self, trigger: str, *, disabled_flags: tuple[str, ...] = ()) -> list:
+        with (
+            _flags_on(*disabled_flags),
+            patch("posthoganalytics.capture") as capture,
+            patch("products.tasks.backend.push_dispatcher.send_user_push.delay"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            if trigger == "turn_completed":
+                notify_task_run_turn_completed(self.task_run)
+            elif trigger == "user_stopped":
+                dispatch_turn_completed(self.task_run, stop_reason="cancelled")
+            elif trigger == "failed":
+                notify_task_run_failed(self.task_run)
+            elif trigger == "awaiting":
+                notify_task_run_awaiting_input(self.task_run)
+            elif trigger == "completed":
+                notify_task_run_completed(self.task_run)
+            elif trigger == "cancelled":
+                notify_task_run_cancelled(self.task_run)
+        self.sent_events = [
+            c.kwargs for c in capture.call_args_list if c.kwargs.get("event") == "posthog ai notification sent"
+        ]
+        return stored_notifications_for_team(self.team.id)
+
+    @parameterized.expand(
+        [
+            ("turn_completed", "finished", "PostHog AI finished your chat"),
+            ("failed", "error", "PostHog AI ran into an error"),
+            ("awaiting", "needs_input", "PostHog AI needs your input"),
+        ]
+    )
+    def test_creator_gets_a_bell_entry_with_generic_text(self, trigger, kind, title):
+        [notification] = self._notify(trigger)
+
+        self.assertEqual(notification.notification_type, "posthog_ai_chat")
+        self.assertEqual(notification.title, title)
+        self.assertEqual(notification.resolved_user_ids, [self.user.id])
+        self.assertEqual(notification.source_url, f"/project/{self.team.id}/ai?chat={self.conversation.id}")
+        self.assertNotIn("Private chat title", notification.title + notification.body)
+        [sent] = self.sent_events
+        self.assertEqual(sent["distinct_id"], self.user.distinct_id)
+        self.assertEqual(sent["properties"]["kind"], kind)
+        self.assertEqual(sent["properties"]["channel"], "in_app")
+
+    @parameterized.expand([("completed",), ("cancelled",), ("user_stopped",)])
+    def test_run_level_and_user_stopped_events_create_nothing(self, trigger):
+        self.assertEqual(self._notify(trigger), [])
+
+    def test_langgraph_chat_creates_nothing(self):
+        self.conversation.agent_runtime = Conversation.AgentRuntime.LANGGRAPH
+        self.conversation.save(update_fields=["agent_runtime"])
+
+        self.assertEqual(self._notify("turn_completed"), [])
+
+    def test_only_the_creator_is_notified(self):
+        other = User.objects.create_user(email="other@example.com", first_name="Other", password="password")
+        OrganizationMembership.objects.create(user=other, organization=self.organization)
+        self.task.state = {"mobile_push_user_ids": [other.id]}
+        self.task.save(update_fields=["state"])
+
+        [notification] = self._notify("turn_completed")
+
+        self.assertEqual(notification.resolved_user_ids, [self.user.id])
+
+    @parameterized.expand(
+        [
+            ("switch_off", "preferences_disabled"),
+            ("flag_off", "flag_disabled"),
+            ("watching", "presence_suppressed"),
+            ("left_organization", "access_denied"),
+        ]
+    )
+    def test_dropped_notifications_create_nothing_and_are_counted(self, reason, outcome):
+        disabled_flags: tuple[str, ...] = ()
+        if reason == "switch_off":
+            self.user.partial_notification_settings = {"posthog_ai_web_notifications_enabled": False}
+            self.user.save(update_fields=["partial_notification_settings"])
+        elif reason == "flag_off":
+            disabled_flags = ("posthog-ai-web-notifications",)
+        elif reason == "watching":
+            token = UserPushToken.objects.create(user=self.user, token="ExponentPushToken[watching]", platform="ios")
+            TaskPresence.objects.for_team(self.team.id).create(
+                team=self.team,
+                task=self.task,
+                user=self.user,
+                push_token=token,
+                expires_at=timezone.now() + timedelta(seconds=60),
+            )
+        else:
+            OrganizationMembership.objects.filter(user=self.user).delete()
+        labels = {"kind": "turn_completed", "channel": "in_app", "outcome": outcome}
+        before = REGISTRY.get_sample_value("posthog_tasks_web_notification_outcomes_total", labels) or 0.0
+
+        self.assertEqual(self._notify("turn_completed", disabled_flags=disabled_flags), [])
+
+        after = REGISTRY.get_sample_value("posthog_tasks_web_notification_outcomes_total", labels) or 0.0
+        self.assertEqual(after, before + 1)
+
+    def test_cooldown_collapses_repeats_per_kind(self):
+        self._notify("turn_completed")
+        self._notify("turn_completed")
+        notifications = self._notify("failed")
+
+        self.assertEqual(
+            [n.title for n in notifications], ["PostHog AI finished your chat", "PostHog AI ran into an error"]
+        )

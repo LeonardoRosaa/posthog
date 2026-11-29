@@ -23,23 +23,38 @@ from typing import TYPE_CHECKING, Literal, cast
 from django.conf import settings
 from django.db import InterfaceError, OperationalError, close_old_connections, transaction
 from django.db.models import Exists, OuterRef
+from django.utils import timezone
 
 import structlog
 
+from posthog.event_usage import report_user_action
 from posthog.models.user import User
 from posthog.push_notifications import mobile_push_payload_enabled
 from posthog.tasks.push_notifications import send_user_push
 
 from products.access_control.backend.facade.user_access_control import UserAccessControl
+from products.notifications.backend.facade.api import (
+    NotificationData,
+    NotificationType,
+    Priority,
+    TargetType,
+    create_notification,
+)
+from products.posthog_ai.backend.task_ownership import sandbox_conversation_id_for_task
+from products.tasks.backend.feature_flags import posthog_ai_web_notifications_enabled
 from products.tasks.backend.logic.services.compute_quota import organization_deactivated
-from products.tasks.backend.metrics import PUSH_DISPATCHER_FAILURES_TOTAL, PUSH_DISPATCHER_OUTCOMES_TOTAL
+from products.tasks.backend.metrics import (
+    PUSH_DISPATCHER_FAILURES_TOTAL,
+    PUSH_DISPATCHER_OUTCOMES_TOTAL,
+    WEB_NOTIFICATION_OUTCOMES_TOTAL,
+)
 from products.tasks.backend.mobile_push import (
     enqueue_mobile_pr_outcome,
     mobile_push_user_ids,
     suppressed_push_token_ids_for_task,
     task_mobile_push_eligible,
 )
-from products.tasks.backend.models import Task, TaskRun
+from products.tasks.backend.models import Task, TaskPresence, TaskRun
 from products.tasks.backend.redis import get_tasks_cache
 from products.tasks.backend.visibility import task_visibility_q
 
@@ -90,6 +105,7 @@ def notify_task_run_completed(task_run: TaskRun) -> None:
 def notify_task_run_failed(task_run: TaskRun) -> None:
     """Fire a push notification when ``task_run`` ends with a failure."""
     _enqueue(task_run, kind="failed", body=f'"{_task_title(task_run)}" failed')
+    _notify_posthog_ai_chat(task_run, kind="failed")
 
 
 def notify_task_run_cancelled(task_run: TaskRun) -> None:
@@ -100,6 +116,7 @@ def notify_task_run_cancelled(task_run: TaskRun) -> None:
 def notify_task_run_awaiting_input(task_run: TaskRun, *, on_enqueued: Callable[[], None] | None = None) -> bool:
     """Return whether a push was scheduled; on_enqueued confirms Celery accepted it after commit."""
     _project_awaiting_input_activity(task_run)
+    _notify_posthog_ai_chat(task_run, kind="awaiting")
     return _enqueue(
         task_run, kind="awaiting", body=f'"{_task_title(task_run)}" needs your input', on_enqueued=on_enqueued
     )
@@ -108,6 +125,7 @@ def notify_task_run_awaiting_input(task_run: TaskRun, *, on_enqueued: Callable[[
 def notify_task_run_turn_completed(task_run: TaskRun) -> None:
     _project_completed_activity(task_run)
     _enqueue(task_run, kind="turn_completed", body=f'"{_task_title(task_run)}" finished')
+    _notify_posthog_ai_chat(task_run, kind="turn_completed")
 
 
 def notify_task_pull_request_outcome(*, task_id: str, run_id: str, team_id: int, pr_url: str, merged: bool) -> None:
@@ -364,13 +382,7 @@ def _enqueue_user(
     if not mobile_push_payload_enabled(user, data):
         PUSH_DISPATCHER_OUTCOMES_TOTAL.labels(kind=kind, outcome="preferences_disabled").inc()
         return False
-    if (
-        not user.teams.filter(id=task.team_id).exists()
-        or not UserAccessControl(user=user, team=task.team).check_access_level_for_resource("task", "viewer")
-        or not Task.objects.filter(id=task.id, team_id=task.team_id, deleted=False)
-        .filter(task_visibility_q(user.id))
-        .exists()
-    ):
+    if not _user_can_view_task(user, task):
         PUSH_DISPATCHER_OUTCOMES_TOTAL.labels(kind=kind, outcome="access_denied").inc()
         return False
     cooldown_key = f"push_notification:{cooldown_subject}:{kind}"
@@ -423,3 +435,111 @@ def _enqueue_user(
 
     transaction.on_commit(dispatch)
     return accepted
+
+
+def _user_can_view_task(user: User, task: Task) -> bool:
+    return (
+        user.teams.filter(id=task.team_id).exists()
+        and UserAccessControl(user=user, team=task.team).check_access_level_for_resource("task", "viewer")
+        and Task.objects.filter(id=task.id, team_id=task.team_id, deleted=False)
+        .filter(task_visibility_q(user.id))
+        .exists()
+    )
+
+
+# The web channels for PostHog AI chats, beside the mobile push above. Only the chat's creator hears
+# about it, and the text names the kind of event but never the chat title or its messages.
+WebNotificationKind = Literal["finished", "error", "needs_input"]
+_WEB_NOTIFICATION_KINDS: dict[PushKind, WebNotificationKind] = {
+    "turn_completed": "finished",
+    "failed": "error",
+    "awaiting": "needs_input",
+}
+_WEB_NOTIFICATION_TEXT: dict[WebNotificationKind, tuple[str, str]] = {
+    "finished": ("PostHog AI finished your chat", "Your answer is ready."),
+    "error": ("PostHog AI ran into an error", "Open the chat to see what went wrong."),
+    "needs_input": ("PostHog AI needs your input", "Open the chat to answer and let it continue."),
+}
+POSTHOG_AI_WEB_NOTIFICATIONS_SETTING = "posthog_ai_web_notifications_enabled"
+
+
+def _notify_posthog_ai_chat(task_run: TaskRun, *, kind: PushKind) -> None:
+    """Best-effort, like ``_enqueue``: it sits on the same task-lifecycle paths and must not raise."""
+    try:
+        _notify_posthog_ai_chat_inner(task_run, kind=kind)
+    except Exception as exc:
+        WEB_NOTIFICATION_OUTCOMES_TOTAL.labels(kind=kind, channel="in_app", outcome=_failure_reason(exc)).inc()
+        logger.warning("push_dispatcher.web_notification_failed", run_id=str(task_run.id), kind=kind, exc_info=True)
+
+
+def _notify_posthog_ai_chat_inner(task_run: TaskRun, *, kind: PushKind) -> None:
+    task = Task.objects.filter(id=task_run.task_id, team_id=task_run.team_id, deleted=False).first()
+    if task is None or task.origin_product != Task.OriginProduct.POSTHOG_AI or task.created_by_id is None:
+        return
+    # Only sandbox chats have a backing task, so a LangGraph chat never gets this far.
+    conversation_id = sandbox_conversation_id_for_task(task.id, task.created_by_id)
+    if conversation_id is None:
+        return
+
+    def count(outcome: str) -> None:
+        WEB_NOTIFICATION_OUTCOMES_TOTAL.labels(kind=kind, channel="in_app", outcome=outcome).inc()
+
+    if organization_deactivated(task.team_id):
+        return count("organization_deactivated")
+    user = User.objects.get(id=task.created_by_id)
+    if user.notification_settings.get(POSTHOG_AI_WEB_NOTIFICATIONS_SETTING, True) is not True:
+        return count("preferences_disabled")
+    if not posthog_ai_web_notifications_enabled(user, task.team):
+        return count("flag_disabled")
+    if not _user_can_view_task(user, task):
+        return count("access_denied")
+    # Any device watching the chat counts, the same rule mobile push follows.
+    if (
+        TaskPresence.objects.for_team(task.team_id)
+        .filter(task_id=task.id, user_id=user.id, expires_at__gt=timezone.now())
+        .exists()
+    ):
+        return count("presence_suppressed")
+
+    web_kind = _WEB_NOTIFICATION_KINDS[kind]
+    title, body = _WEB_NOTIFICATION_TEXT[web_kind]
+    cooldown_key = f"web_notification:{task_run.id}:{user.id}:{kind}"
+
+    def send() -> None:
+        if not get_tasks_cache().add(cooldown_key, True, timeout=_COOLDOWN_SECONDS[kind]):
+            return count("cooldown_deduped")
+        try:
+            event = create_notification(
+                NotificationData(
+                    team_id=task.team_id,
+                    notification_type=NotificationType.POSTHOG_AI_CHAT,
+                    title=title,
+                    body=body,
+                    target_type=TargetType.USER,
+                    target_id=str(user.id),
+                    resource_type="task",
+                    resource_id=str(task.id),
+                    source_url=f"/project/{task.team_id}/ai?chat={conversation_id}",
+                    priority=Priority.NORMAL,
+                )
+            )
+        except Exception:
+            # Free the cooldown so the next event for this chat can try again.
+            get_tasks_cache().delete(cooldown_key)
+            raise
+        if event is None:
+            return count("not_created")
+        count("sent")
+        report_user_action(
+            user, "posthog ai notification sent", {"kind": web_kind, "channel": "in_app"}, team=task.team
+        )
+
+    def dispatch() -> None:
+        # on_commit runs this after the caller's transaction, outside the try in _notify_posthog_ai_chat.
+        try:
+            send()
+        except Exception as exc:
+            count(_failure_reason(exc))
+            logger.warning("push_dispatcher.web_notification_failed", run_id=str(task_run.id), kind=kind, exc_info=True)
+
+    transaction.on_commit(dispatch)

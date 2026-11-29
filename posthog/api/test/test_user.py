@@ -2830,6 +2830,7 @@ class TestUserAPI(APIBaseTest):
                 "mobile_push_report_pr_ready_enabled": True,
                 "mobile_push_report_pr_outcomes_enabled": True,
                 "mobile_push_snooze_enabled": True,
+                "posthog_ai_web_notifications_enabled": True,
                 "project_weekly_digest_disabled": {"123": True},  # Note: JSON converts int keys to strings
                 "all_weekly_digest_disabled": True,
                 "error_tracking_issue_assigned": False,
@@ -2874,6 +2875,7 @@ class TestUserAPI(APIBaseTest):
                 "mobile_push_report_pr_ready_enabled": True,
                 "mobile_push_report_pr_outcomes_enabled": True,
                 "mobile_push_snooze_enabled": True,
+                "posthog_ai_web_notifications_enabled": True,
                 "project_weekly_digest_disabled": {"123": True},
                 "all_weekly_digest_disabled": True,
                 "error_tracking_issue_assigned": False,
@@ -3166,6 +3168,7 @@ class TestUserAPI(APIBaseTest):
                 "mobile_push_report_pr_ready_enabled": True,
                 "mobile_push_report_pr_outcomes_enabled": True,
                 "mobile_push_snooze_enabled": True,
+                "posthog_ai_web_notifications_enabled": True,
                 "project_weekly_digest_disabled": {},  # Default value
                 "all_weekly_digest_disabled": True,
                 "error_tracking_issue_assigned": True,  # Default value
