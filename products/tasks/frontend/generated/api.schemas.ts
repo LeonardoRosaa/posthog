@@ -3365,6 +3365,17 @@ export interface WarmTaskResumeResponseApi {
     run_id: string
 }
 
+/**
+ * Request body for the web presence beacon and its leave call.
+ *
+ * The leave call is sent with `navigator.sendBeacon`, which can't set headers, so it posts a
+ * form body carrying `csrfmiddlewaretoken` beside `client_id`.
+ */
+export interface TaskWebPresenceRequestApi {
+    /** Random UUID the browser tab generates once and reuses for every beacon and leave call, so each tab holds its own presence row. */
+    client_id: string
+}
+
 export interface PaginatedTaskRunDetailDTOListApi {
     count: number
     /** @nullable */

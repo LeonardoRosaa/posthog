@@ -241,6 +241,7 @@ from products.tasks.backend.presentation.serializers import (
     TaskSummariesRequestSerializer,
     TaskSummarySerializer,
     TaskUsageResponseSerializer,
+    TaskWebPresenceRequestSerializer,
     TaskWriteSerializer,
     WarmTaskRequestSerializer,
     WarmTaskResponseSerializer,
@@ -2210,6 +2211,51 @@ class TaskViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
             outcome = tasks_facade.beacon_task_presence(pk, self.team_id, self._user_id(), device_id=device_id)
         if outcome == "not_found":
             raise NotFound("device_id does not match a push token registered by the caller")
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @validated_request(
+        request_serializer=TaskWebPresenceRequestSerializer,
+        responses={
+            204: OpenApiResponse(description="Presence recorded for this browser tab."),
+            404: OpenApiResponse(description="Task not found."),
+        },
+        summary="Beacon presence for a web tab watching this task",
+        description=(
+            "Idempotent upsert: marks the calling user as actively watching this task from the browser tab "
+            "identified by `client_id`, for the next ~60 seconds. Needs no push token. While the row is active, "
+            "the push fanout suppresses that user's notifications for this task on every channel. The web app "
+            "calls this every ~30s while the chat is on screen in a visible, focused tab."
+        ),
+    )
+    @action(detail=True, methods=["post"], url_path="web_presence", required_scopes=["task:write"])
+    def web_presence(self, request: Request, pk: str | None = None, **kwargs: Any) -> Response:
+        outcome = tasks_facade.beacon_task_web_presence(
+            pk, self.team_id, self._user_id(), client_id=request.validated_data["client_id"]
+        )
+        if outcome == "not_found":
+            raise NotFound()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @validated_request(
+        request_serializer=TaskWebPresenceRequestSerializer,
+        responses={
+            204: OpenApiResponse(description="Presence cleared for this browser tab."),
+            404: OpenApiResponse(description="Task not found."),
+        },
+        summary="Clear presence for a web tab that stopped watching this task",
+        description=(
+            "Deletes the presence row for `client_id`, so notifications resume at once instead of after the "
+            "~60s expiry. Accepts a form body so the web app can send it with `navigator.sendBeacon` when the "
+            "tab is hidden. A missing row is not an error."
+        ),
+    )
+    @action(detail=True, methods=["post"], url_path="web_presence/leave", required_scopes=["task:write"])
+    def web_presence_leave(self, request: Request, pk: str | None = None, **kwargs: Any) -> Response:
+        outcome = tasks_facade.leave_task_web_presence(
+            pk, self.team_id, self._user_id(), client_id=request.validated_data["client_id"]
+        )
+        if outcome == "not_found":
+            raise NotFound()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

@@ -5264,6 +5264,21 @@ class TaskPresenceBeaconRequestSerializer(serializers.Serializer):
     )
 
 
+class TaskWebPresenceRequestSerializer(serializers.Serializer):
+    """Request body for the web presence beacon and its leave call.
+
+    The leave call is sent with `navigator.sendBeacon`, which can't set headers, so it posts a
+    form body carrying `csrfmiddlewaretoken` beside `client_id`.
+    """
+
+    client_id = serializers.UUIDField(
+        help_text=(
+            "Random UUID the browser tab generates once and reuses for every beacon and leave call, "
+            "so each tab holds its own presence row."
+        ),
+    )
+
+
 class SlackThreadContextQuerySerializer(serializers.Serializer):
     """Query params for the slack-thread debug endpoint."""
 

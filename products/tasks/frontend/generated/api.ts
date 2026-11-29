@@ -132,6 +132,7 @@ import type {
     TaskThreadMessageWriteApi,
     TaskUsageResponseApi,
     TaskUserBasicInfoApi,
+    TaskWebPresenceRequestApi,
     TaskWriteApi,
     TasksAIRunPreferencesApi,
     TasksAgentInstructionsApi,
@@ -1534,6 +1535,50 @@ export const tasksWarmResumeCreate = async (
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
         body: JSON.stringify(warmTaskResumeRequestApi),
+    })
+}
+
+export const getTasksWebPresenceCreateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/tasks/${id}/web_presence/`
+}
+
+/**
+ * Idempotent upsert: marks the calling user as actively watching this task from the browser tab identified by `client_id`, for the next ~60 seconds. Needs no push token. While the row is active, the push fanout suppresses that user's notifications for this task on every channel. The web app calls this every ~30s while the chat is on screen in a visible, focused tab.
+ * @summary Beacon presence for a web tab watching this task
+ */
+export const tasksWebPresenceCreate = async (
+    projectId: string,
+    id: string,
+    taskWebPresenceRequestApi: TaskWebPresenceRequestApi,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getTasksWebPresenceCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(taskWebPresenceRequestApi),
+    })
+}
+
+export const getTasksWebPresenceLeaveCreateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/tasks/${id}/web_presence/leave/`
+}
+
+/**
+ * Deletes the presence row for `client_id`, so notifications resume at once instead of after the ~60s expiry. Accepts a form body so the web app can send it with `navigator.sendBeacon` when the tab is hidden. A missing row is not an error.
+ * @summary Clear presence for a web tab that stopped watching this task
+ */
+export const tasksWebPresenceLeaveCreate = async (
+    projectId: string,
+    id: string,
+    taskWebPresenceRequestApi: TaskWebPresenceRequestApi,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getTasksWebPresenceLeaveCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(taskWebPresenceRequestApi),
     })
 }
 

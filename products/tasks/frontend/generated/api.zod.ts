@@ -1980,6 +1980,38 @@ export const TasksWarmResumeCreateBody = /* @__PURE__ */ zod
     .describe('Request body for warming a successor to an existing terminal task run.')
 
 /**
+ * Idempotent upsert: marks the calling user as actively watching this task from the browser tab identified by `client_id`, for the next ~60 seconds. Needs no push token. While the row is active, the push fanout suppresses that user's notifications for this task on every channel. The web app calls this every ~30s while the chat is on screen in a visible, focused tab.
+ * @summary Beacon presence for a web tab watching this task
+ */
+export const TasksWebPresenceCreateBody = /* @__PURE__ */ zod
+    .object({
+        client_id: zod
+            .uuid()
+            .describe(
+                'Random UUID the browser tab generates once and reuses for every beacon and leave call, so each tab holds its own presence row.'
+            ),
+    })
+    .describe(
+        "Request body for the web presence beacon and its leave call.\n\nThe leave call is sent with `navigator.sendBeacon`, which can't set headers, so it posts a\nform body carrying `csrfmiddlewaretoken` beside `client_id`."
+    )
+
+/**
+ * Deletes the presence row for `client_id`, so notifications resume at once instead of after the ~60s expiry. Accepts a form body so the web app can send it with `navigator.sendBeacon` when the tab is hidden. A missing row is not an error.
+ * @summary Clear presence for a web tab that stopped watching this task
+ */
+export const TasksWebPresenceLeaveCreateBody = /* @__PURE__ */ zod
+    .object({
+        client_id: zod
+            .uuid()
+            .describe(
+                'Random UUID the browser tab generates once and reuses for every beacon and leave call, so each tab holds its own presence row.'
+            ),
+    })
+    .describe(
+        "Request body for the web presence beacon and its leave call.\n\nThe leave call is sent with `navigator.sendBeacon`, which can't set headers, so it posts a\nform body carrying `csrfmiddlewaretoken` beside `client_id`."
+    )
+
+/**
  * Create a new run for a specific task without starting execution.
  * @summary Create task run
  */
