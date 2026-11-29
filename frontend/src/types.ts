@@ -530,6 +530,7 @@ export interface NotificationSettings {
     realtime_notifications_disabled?: Record<string, Record<string, boolean>>
     pipeline_notifications_disabled?: Record<string, boolean>
     task_comments_slack_dm?: boolean
+    posthog_ai_web_notifications_enabled?: boolean
 }
 
 export interface WebAnalyticsDigestMetricChange {

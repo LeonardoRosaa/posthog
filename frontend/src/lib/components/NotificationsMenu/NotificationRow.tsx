@@ -101,6 +101,10 @@ export const REALTIME_NOTIFICATION_TYPE_META: Record<string, { label: string; de
         label: 'Feature flag failures',
         description: 'When a feature flag in your project fails to evaluate',
     },
+    posthog_ai_chat: {
+        label: 'PostHog AI chats',
+        description: 'When PostHog AI finishes, hits an error, or needs your input in a chat you started',
+    },
 }
 
 export function NotificationTitle({

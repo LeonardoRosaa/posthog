@@ -94,7 +94,10 @@ export const realtimeNotificationPreferencesLogic = kea<realtimeNotificationPref
         activeTypes: [
             () => [userLogic.selectors.user],
             (user: null | import('~/types').UserType): string[] =>
-                (user?.active_realtime_notification_types ?? []) as string[],
+                // PostHog AI chat notifications have their own switch, which also covers browser notifications.
+                ((user?.active_realtime_notification_types ?? []) as string[]).filter(
+                    (type) => type !== 'posthog_ai_chat'
+                ),
         ],
         disabledMap: [
             () => [userLogic.selectors.user],

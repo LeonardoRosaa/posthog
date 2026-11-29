@@ -9,6 +9,7 @@ import { userLogic } from 'scenes/userLogic'
 
 import { TeamBasicType } from '~/types'
 
+import { PostHogAINotificationsSwitch } from './PostHogAINotificationsSwitch'
 import { QuillRealtimeNotificationPreferences } from './QuillRealtimeNotificationPreferences'
 import { ProjectState, realtimeNotificationPreferencesLogic } from './realtimeNotificationPreferencesLogic'
 
@@ -20,22 +21,36 @@ export function RealtimeNotificationPreferences(): JSX.Element {
         useValues(realtimeNotificationPreferencesLogic)
     const { setProjectExpanded } = useActions(realtimeNotificationPreferencesLogic)
     const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
+    const posthogAIWebNotifications = useFeatureFlag('POSTHOG_AI_WEB_NOTIFICATIONS')
 
     const handleSetAll = (enabled: boolean): void => updateAllRealtimeNotifications(teamIds, activeTypes, enabled)
 
     const handleToggleProject = (teamId: number, state: ProjectState): void =>
         updateRealtimeNotificationForProject(teamId, activeTypes, state === 'off')
 
+    const posthogAISwitch = posthogAIWebNotifications ? <PostHogAINotificationsSwitch /> : null
+
     if (todayRailNav) {
-        return <QuillRealtimeNotificationPreferences onSetAll={handleSetAll} onToggleProject={handleToggleProject} />
+        return (
+            <div className="flex flex-col gap-3">
+                {posthogAISwitch}
+                <QuillRealtimeNotificationPreferences onSetAll={handleSetAll} onToggleProject={handleToggleProject} />
+            </div>
+        )
     }
 
     if (activeTypes.length === 0) {
-        return <div className="text-muted text-sm">No real-time notifications are wired up for your account yet.</div>
+        return (
+            <div className="space-y-3">
+                {posthogAISwitch}
+                <div className="text-muted text-sm">No real-time notifications are wired up for your account yet.</div>
+            </div>
+        )
     }
 
     return (
         <div className="space-y-3">
+            {posthogAISwitch}
             <div className="flex flex-row items-center gap-2">
                 <LemonButton
                     size="xsmall"
