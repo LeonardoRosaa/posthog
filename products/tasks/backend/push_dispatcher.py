@@ -489,6 +489,10 @@ def _notify_posthog_ai_chat(
         return False
 
 
+# The frontend reads this query parameter (posthogAiNotificationClickLogic) and removes it after capturing the click.
+NOTIFICATION_CLICK_MARKER = "notification_kind"
+
+
 def _notify_posthog_ai_chat_inner(task_run: TaskRun, *, kind: PushKind, on_enqueued: Callable[[], None] | None) -> bool:
     task = Task.objects.filter(id=task_run.task_id, team_id=task_run.team_id, deleted=False).first()
     if task is None or task.origin_product != Task.OriginProduct.POSTHOG_AI or task.created_by_id is None:
@@ -556,7 +560,14 @@ def _notify_posthog_ai_chat_inner(task_run: TaskRun, *, kind: PushKind, on_enque
         # The tag and topic are the chat, so a newer notification about it replaces the older one.
         enqueue_web_push(
             user.id,
-            WebPushMessage(title=title, body=body, url=chat_url, tag=str(conversation_id), data={"kind": web_kind}),
+            WebPushMessage(
+                title=title,
+                body=body,
+                # The marker tells the app the page was opened from this notification, so it can count the click.
+                url=f"{chat_url}&{NOTIFICATION_CLICK_MARKER}={web_kind}",
+                tag=str(conversation_id),
+                data={"kind": web_kind},
+            ),
             source="posthog_ai_chat",
             topic=conversation_id.hex,
         )

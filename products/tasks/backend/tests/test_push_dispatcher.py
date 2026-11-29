@@ -673,7 +673,7 @@ class TestPostHogAIChatNotifications(TestCase):
                 "user_id": self.user.id,
                 "title": title,
                 "body": notification.body,
-                "url": chat_url,
+                "url": f"{chat_url}&notification_kind={kind}",
                 "source": "posthog_ai_chat",
                 "tag": str(self.conversation.id),
                 "data": {"kind": kind},
