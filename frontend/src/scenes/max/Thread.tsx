@@ -35,6 +35,7 @@ import {
     getThinkingMessageFromResponse,
     runStreamLogic,
     useAttachedContext,
+    useChatPresence,
     useForegroundStream,
     useThreadSkin,
 } from 'products/posthog_ai/frontend/api/logics'
@@ -131,6 +132,8 @@ export function Thread({ compact = false }: { compact?: boolean }): JSX.Element 
     // panelId) never registers. Cleared on unmount / conversation change via the streamKey dependency.
     const rendersSandboxThread = isSandboxRuntime || isConvertedConversation
     useForegroundStream(panelId === SIDE_PANEL_PANEL_ID && rendersSandboxThread ? sandboxConversationKey : null)
+    // Unlike the foreground stream, presence counts the full-page /ai chat too: the user is watching it either way.
+    useChatPresence(rendersSandboxThread ? conversation?.task?.id : null)
 
     // While the side panel shows a sandbox thread, tell the agent its tool calls are applied back into
     // whatever the user has open (the prompt-side half of the apply-back the foreground stream enables).
