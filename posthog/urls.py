@@ -59,6 +59,7 @@ from products.notebooks.backend.facade.sql_v2 import (
     notebook_sql_v2_data_plane,
     notebook_sql_v2_data_plane_status,
 )
+from products.notifications.backend.presentation.service_worker import SERVICE_WORKER_PATH, web_push_service_worker
 from products.product_tours.backend.api import product_tours
 from products.security.backend.presentation.hub_api import urlpatterns as security_hub_urlpatterns
 from products.signals.backend.facade.urls import (
@@ -141,6 +142,7 @@ urlpatterns = [
     # index.html so Storybook's static server, which does no directory-index resolution, serves the
     # same file at the same URL.
     path("replay_player_frame/index.html", replay_player_frame),
+    path(SERVICE_WORKER_PATH, web_push_service_worker),
     opt_slash_path("_health", health),
     opt_slash_path("_stats", stats),
     opt_slash_path("_preflight", preflight_check),

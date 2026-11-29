@@ -197,3 +197,12 @@ class TestWebPushSubscriptionAPI(TestCase):
         response = self.client.get("/api/web_push_subscriptions/config/")
 
         self.assertEqual(response.json(), {"vapid_public_key": _VAPID_SETTINGS["WEB_PUSH_VAPID_PUBLIC_KEY"]})
+
+
+class TestWebPushServiceWorker(TestCase):
+    def test_worker_is_served_from_the_root_without_a_session(self):
+        response = APIClient().get("/notifications-sw.js")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/javascript; charset=utf-8")
+        self.assertIn(b"showNotification", response.content)
