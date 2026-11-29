@@ -8,6 +8,7 @@ import {
     isTurnComplete,
     permissionRequestId,
     turnCompletedSuccessfully,
+    turnStopReason,
 } from '../../src/lib/side-effects.js'
 
 const cases = JSON.parse(
@@ -15,7 +16,7 @@ const cases = JSON.parse(
 ) as {
     name: string
     event: Record<string, unknown>
-    expect: Record<string, boolean>
+    expect: Record<string, boolean | string | null>
 }[]
 
 const PERMISSION_PARAMS = { requestId: 'perm-1', toolCall: { title: 'Run tests' }, options: [{ optionId: 'allow' }] }
@@ -35,6 +36,7 @@ describe('side-effect predicates', () => {
                 pi_error: isPiTurnError(event),
                 session_update: isSessionUpdate(event),
                 successful: turnCompletedSuccessfully(event),
+                stop_reason: turnStopReason(event),
             }
             expect(actual).toEqual(Object.fromEntries(Object.keys(actual).map((key) => [key, expected[key]])))
         })

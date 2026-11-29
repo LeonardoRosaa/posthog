@@ -92,25 +92,30 @@ export function isPiTurnError(event: Record<string, unknown>): boolean {
     return piTurnCompleted !== null && piTurnCompleted['stopReason'] === PI_STOP_REASON_ERROR
 }
 
-export function turnCompletedSuccessfully(event: Record<string, unknown>): boolean {
+// turnStopReason mirrors ee/hogai/sandbox/types.py:turn_stop_reason exactly.
+export function turnStopReason(event: Record<string, unknown>): string | null {
+    let payload: unknown
     if (event['type'] === PI_EVENT_TYPE) {
-        const piTurnCompleted = asPiTurnCompletedEvent(event)
-        return piTurnCompleted !== null && piTurnCompleted['stopReason'] === STOP_REASON_END_TURN
+        payload = asPiTurnCompletedEvent(event)
+    } else if (event['type'] === ACP_NOTIFICATION_TYPE) {
+        const notification = event['notification']
+        if (typeof notification !== 'object' || notification === null || Array.isArray(notification)) {
+            return null
+        }
+        const notif = notification as Record<string, unknown>
+        payload = notif['method'] === TURN_COMPLETE_METHOD ? notif['params'] : notif['result']
+    } else {
+        return null
     }
-    if (event['type'] !== ACP_NOTIFICATION_TYPE) {
-        return false
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+        return null
     }
-    const notification = event['notification']
-    if (typeof notification !== 'object' || notification === null) {
-        return false
-    }
-    const notif = notification as Record<string, unknown>
-    const payload = notif['method'] === TURN_COMPLETE_METHOD ? notif['params'] : notif['result']
-    return (
-        typeof payload === 'object' &&
-        payload !== null &&
-        (payload as Record<string, unknown>)['stopReason'] === STOP_REASON_END_TURN
-    )
+    const stopReason = (payload as Record<string, unknown>)['stopReason']
+    return typeof stopReason === 'string' && stopReason !== '' ? stopReason : null
+}
+
+export function turnCompletedSuccessfully(event: Record<string, unknown>): boolean {
+    return turnStopReason(event) === STOP_REASON_END_TURN
 }
 
 export function isIdleResumeTurnComplete(event: Record<string, unknown>): boolean {

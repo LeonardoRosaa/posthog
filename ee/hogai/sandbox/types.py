@@ -15,6 +15,7 @@ BACKGROUND_TURN_COMPLETE_METHOD = "_posthog/background_turn_complete"
 
 # Stop reasons
 STOP_REASON_END_TURN = "end_turn"
+STOP_REASON_CANCELLED = "cancelled"
 IDLE_RESUME_STOP_REASON = "idle_resume"
 
 # pi agent event shapes
@@ -87,28 +88,41 @@ def pi_turn_error(event: dict) -> bool:
     return pi_event.get("stopReason") == PI_STOP_REASON_ERROR
 
 
-def turn_completed_successfully(event: Mapping[str, object]) -> bool:
-    """True when a turn-closing event reports ``end_turn`` as its stop reason.
+def turn_stop_reason(event: Mapping[str, object]) -> str | None:
+    """The stop reason a turn-closing event reports, or None when it carries none.
 
-    `is_turn_complete` answers "the turn is over". This answers "the turn is over and the
-    agent finished its work", which a caller needs before it acts on the turn's result. The
-    stop reason sits in a different place in each of the three envelopes.
+    The stop reason sits in a different place in each of the three envelopes: the pi event,
+    the synthetic ``_posthog/turn_complete`` params, and the raw ACP prompt response's result.
     """
     if event.get("type") == PI_EVENT_TYPE:
         pi_event = event.get("event")
         if not isinstance(pi_event, dict) or pi_event.get("type") != PI_TURN_COMPLETED_TYPE:
-            return False
-        return pi_event.get("stopReason") == STOP_REASON_END_TURN
-    if event.get("type") != ACP_NOTIFICATION_TYPE:
-        return False
-    notification = event.get("notification")
-    if not isinstance(notification, dict):
-        return False
-    if notification.get("method") == TURN_COMPLETE_METHOD:
-        params = notification.get("params")
-        return isinstance(params, dict) and params.get("stopReason") == STOP_REASON_END_TURN
-    result = notification.get("result")
-    return isinstance(result, dict) and result.get("stopReason") == STOP_REASON_END_TURN
+            return None
+        payload: object = pi_event
+    elif event.get("type") == ACP_NOTIFICATION_TYPE:
+        notification = event.get("notification")
+        if not isinstance(notification, dict):
+            return None
+        payload = (
+            notification.get("params")
+            if notification.get("method") == TURN_COMPLETE_METHOD
+            else notification.get("result")
+        )
+    else:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    stop_reason = payload.get("stopReason")
+    return stop_reason if isinstance(stop_reason, str) and stop_reason else None
+
+
+def turn_completed_successfully(event: Mapping[str, object]) -> bool:
+    """True when a turn-closing event reports ``end_turn`` as its stop reason.
+
+    `is_turn_complete` answers "the turn is over". This answers "the turn is over and the
+    agent finished its work", which a caller needs before it acts on the turn's result.
+    """
+    return turn_stop_reason(event) == STOP_REASON_END_TURN
 
 
 def turn_complete_trace_id(event: Mapping[str, object]) -> str | None:

@@ -8,6 +8,7 @@ from ee.hogai.sandbox.types import (
     is_turn_complete,
     pi_turn_error,
     turn_completed_successfully,
+    turn_stop_reason,
 )
 
 
@@ -18,10 +19,12 @@ from ee.hogai.sandbox.types import (
         for case in json.loads(Path(__file__).with_name("turn_event_contract.json").read_text())
     ],
 )
-def test_turn_event_contract(event: dict[str, object], expected: dict[str, bool]) -> None:
-    assert {
+def test_turn_event_contract(event: dict[str, object], expected: dict[str, bool | str | None]) -> None:
+    actual = {
         "turn_complete": is_turn_complete(event),
         "idle_resume": is_idle_resume_turn_complete(event),
         "pi_error": pi_turn_error(event),
         "successful": turn_completed_successfully(event),
-    } == {key: expected[key] for key in ("turn_complete", "idle_resume", "pi_error", "successful")}
+        "stop_reason": turn_stop_reason(event),
+    }
+    assert actual == {key: expected[key] for key in actual}
