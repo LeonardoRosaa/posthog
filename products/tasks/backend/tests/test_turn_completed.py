@@ -27,22 +27,32 @@ class TestDispatchTurnCompleted(BaseTest):
 
     @parameterized.expand(
         [
-            ("interactive_turn", "interactive", True, True),
-            ("idle_resume", "interactive", False, False),
-            ("background_run", "background", True, False),
+            ("interactive_turn", "interactive", True, None, True, True),
+            ("end_turn", "interactive", True, "end_turn", True, True),
+            ("max_tokens", "interactive", True, "max_tokens", True, True),
+            ("refusal", "interactive", True, "refusal", True, True),
+            ("user_cancelled", "interactive", True, "cancelled", True, False),
+            ("idle_resume", "interactive", False, None, False, False),
+            ("background_run", "background", True, None, False, False),
         ]
     )
     def test_fans_out_only_for_a_completed_interactive_turn(
-        self, _name: str, mode: str, turn_completed: bool, expected: bool
+        self,
+        _name: str,
+        mode: str,
+        turn_completed: bool,
+        stop_reason: str | None,
+        expected: bool,
+        expected_push: bool,
     ) -> None:
         task_run = self._run(mode)
         receiver = MagicMock()
         self._connect(receiver)
 
         with patch("products.tasks.backend.push_dispatcher.notify_task_run_turn_completed") as notify:
-            assert dispatch_turn_completed(task_run, turn_completed=turn_completed) is expected
+            assert dispatch_turn_completed(task_run, turn_completed=turn_completed, stop_reason=stop_reason) is expected
 
-        assert notify.called is expected
+        assert notify.called is expected_push
         assert receiver.called is expected
         if expected:
             assert receiver.call_args.kwargs["task_run"] == task_run
