@@ -79,6 +79,11 @@ def register_web_push_subscription(
     return WebPushSubscriptionData(id=subscription.id, created_at=subscription.created_at)
 
 
+def remove_web_push_subscription(user_id: int, *, endpoint: str) -> None:
+    """Forget this browser for ``user_id``. A browser that belongs to someone else is left alone."""
+    WebPushSubscription.objects.filter(user_id=user_id, endpoint=endpoint).delete()
+
+
 def has_web_push_subscriptions(user_id: int) -> bool:
     return web_push_configured() and WebPushSubscription.objects.filter(user_id=user_id).exists()
 

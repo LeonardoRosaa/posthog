@@ -193,6 +193,28 @@ class TestWebPushSubscriptionAPI(TestCase):
         self.assertEqual(response.json()["attr"], "endpoint")
         self.assertFalse(WebPushSubscription.objects.exists())
 
+    def test_unsubscribing_removes_only_this_browser_of_the_current_user(self):
+        other_user = User.objects.create_and_join(self.organization, "other@example.com", "password")
+        this_browser = "https://fcm.googleapis.com/fcm/send/this"
+        my_other_browser = "https://updates.push.services.mozilla.com/wpush/v2/mine"
+        someone_elses_browser = "https://fcm.googleapis.com/fcm/send/theirs"
+        WebPushSubscription.objects.create(user=self.user, endpoint=this_browser, p256dh="k", auth="a")
+        WebPushSubscription.objects.create(user=self.user, endpoint=my_other_browser, p256dh="k", auth="a")
+        WebPushSubscription.objects.create(user=other_user, endpoint=someone_elses_browser, p256dh="k", auth="a")
+
+        status_codes = [
+            self.client.post(
+                "/api/web_push_subscriptions/unsubscribe/", {"endpoint": endpoint}, format="json"
+            ).status_code
+            for endpoint in (this_browser, this_browser, someone_elses_browser)
+        ]
+
+        self.assertEqual(status_codes, [204, 204, 204])
+        self.assertEqual(
+            set(WebPushSubscription.objects.values_list("user_id", "endpoint")),
+            {(self.user.id, my_other_browser), (other_user.id, someone_elses_browser)},
+        )
+
     def test_config_returns_the_public_key_browsers_subscribe_with(self):
         response = self.client.get("/api/web_push_subscriptions/config/")
 
