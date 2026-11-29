@@ -96,3 +96,19 @@ class NotificationArchiveState(UUIDModel):
                 name="unique_archive_state_per_user",
             ),
         ]
+
+
+class WebPushSubscription(UUIDModel):
+    """One browser that accepted Web Push for a user. A subscription belongs to the browser, not to
+    a project, so it is user-scoped and has no team."""
+
+    # No database constraint, so creating this table takes no lock on the busy posthog_user table.
+    user = models.ForeignKey("posthog.User", on_delete=models.CASCADE, db_constraint=False, related_name="+")
+    # The push service URL the browser handed out. It embeds a per-subscription token, so it never
+    # goes into logs or metric labels.
+    endpoint = models.URLField(max_length=1024, unique=True)
+    p256dh = models.CharField(max_length=128)
+    auth = models.CharField(max_length=64)
+    user_agent = models.CharField(max_length=512, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_success_at = models.DateTimeField(null=True, blank=True)
