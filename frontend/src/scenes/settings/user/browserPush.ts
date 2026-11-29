@@ -29,12 +29,17 @@ export async function requestPermission(): Promise<BrowserNotificationPermission
     return browserPushSupported() ? await Notification.requestPermission() : 'unsupported'
 }
 
-export async function hasPushSubscription(): Promise<boolean> {
+/** The subscription this browser already holds. Never registers the worker or asks for permission. */
+export async function existingPushSubscription(): Promise<PushSubscription | null> {
     if (!browserPushSupported()) {
-        return false
+        return null
     }
     const registration = await navigator.serviceWorker.getRegistration('/')
-    return !!(await registration?.pushManager.getSubscription())
+    return (await registration?.pushManager.getSubscription()) ?? null
+}
+
+export async function hasPushSubscription(): Promise<boolean> {
+    return !!(await existingPushSubscription())
 }
 
 /** Registers the worker and subscribes this browser with the server's key, replacing a subscription made with an older key. */

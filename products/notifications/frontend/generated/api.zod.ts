@@ -71,3 +71,18 @@ export const WebPushSubscriptionsCreateBody = /* @__PURE__ */ zod.object({
         })
         .describe('The keys from PushSubscription.toJSON().'),
 })
+
+/**
+ * Removes the signed-in user's subscription for this browser, for example when they log out. Succeeds when there is nothing to remove, so it is safe to call more than once.
+ * @summary Stop Web Push notifications on this browser
+ */
+export const webPushSubscriptionsUnsubscribeCreateBodyEndpointMax = 1024
+
+export const WebPushSubscriptionsUnsubscribeCreateBody = /* @__PURE__ */ zod.object({
+    endpoint: zod
+        .string()
+        .max(webPushSubscriptionsUnsubscribeCreateBodyEndpointMax)
+        .describe(
+            "The push service URL of the browser to remove, from PushSubscription.endpoint. Only the signed-in user's own subscription with this endpoint is removed."
+        ),
+})

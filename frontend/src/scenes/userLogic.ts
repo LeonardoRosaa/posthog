@@ -9,9 +9,11 @@ import api, { ApiConfig, getCookie } from 'lib/api'
 import { DashboardCompatibleScenes } from 'lib/components/SceneDashboardChoice/sceneDashboardChoiceModalLogic'
 // eslint-disable-next-line import/no-cycle
 import { lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
+import { withTimeout } from 'lib/utils/async'
 import { getAppContext } from 'lib/utils/getAppContext'
 import { clearSession, isOAuthMode, setOAuthContextIds } from 'lib/utils/oauthClient'
 import { identifyUserInPostHog } from 'lib/utils/posthogIdentity'
+import { retryImport } from 'lib/utils/retryImport'
 import { clearPendingVerificationEmail } from 'scenes/authentication/shared/verificationCode'
 
 import { sidePanelStateLogic } from '~/layout/navigation-3000/sidepanel/sidePanelStateLogic'
@@ -454,6 +456,21 @@ export interface userLogicMeta {
 
 export type userLogicType = MakeLogicType<userLogicValues, userLogicActions, Record<string, any>, userLogicMeta>
 
+// The removal call needs the session, so it runs before the session ends, but it must never hold logout up.
+const LOGOUT_BROWSER_PUSH_TIMEOUT_MS = 2000
+
+/** Keeps the next person on this browser from getting this user's notifications. Never throws. */
+async function stopBrowserPushOnLogout(): Promise<void> {
+    try {
+        await withTimeout(async (signal) => {
+            const { stopBrowserPush } = await retryImport(() => import('scenes/settings/user/stopBrowserPush'), 0)
+            await stopBrowserPush(signal)
+        }, LOGOUT_BROWSER_PUSH_TIMEOUT_MS)
+    } catch {
+        // Logging out matters more than this cleanup.
+    }
+}
+
 export const userLogic = kea<userLogicType>([
     path(['scenes', 'userLogic']),
     actions(() => ({
@@ -693,7 +710,7 @@ export const userLogic = kea<userLogicType>([
         ],
     }),
     listeners(({ actions, values, cache }) => ({
-        logout: ({ preserveLocation, nextUrl, reason }) => {
+        logout: async ({ preserveLocation, nextUrl, reason }) => {
             if (cache.loggingOut) {
                 return
             }
@@ -702,6 +719,7 @@ export const userLogic = kea<userLogicType>([
             // Drop the address a signup or login attempt stored for the verify page
             clearPendingVerificationEmail()
             clearSQLEditorDrafts()
+            await stopBrowserPushOnLogout()
 
             // OAuth mode: there's no local Django session to end — just drop the stored cloud
             // token and return to the local login. (A cross-origin /logout POST would do nothing.)

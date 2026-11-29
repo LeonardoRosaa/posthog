@@ -12,7 +12,10 @@ import { UserType } from '~/types'
 
 import { sqlEditorDraftStorage } from 'products/data_warehouse/frontend/sqlEditorDraftStorage'
 
+import { stopBrowserPush } from './settings/user/stopBrowserPush'
 import { userLogic } from './userLogic'
+
+jest.mock('./settings/user/stopBrowserPush')
 
 describe('userLogic', () => {
     const userWithLightTheme = { ...MOCK_DEFAULT_USER, theme_mode: 'light' as const }
@@ -63,7 +66,7 @@ describe('userLogic', () => {
 
         it.each([undefined, '/api/agentic/authorize?state=example-state'])(
             'clears drafts without removing preferences when logging out to %s',
-            (nextUrl) => {
+            async (nextUrl) => {
                 let submittedNext: string | null = null
                 const submit = jest
                     .spyOn(HTMLFormElement.prototype, 'submit')
@@ -77,7 +80,9 @@ describe('userLogic', () => {
                 localStorage.setItem('theme', 'dark')
                 sessionStorage.setItem('other-session-state', 'keep')
 
-                userLogic.actions.logout(false, nextUrl)
+                await expectLogic(userLogic, () => {
+                    userLogic.actions.logout(false, nextUrl)
+                }).toFinishAllListeners()
 
                 expect(submit).toHaveBeenCalledTimes(1)
                 expect(submittedNext).toEqual(nextUrl ?? null)
@@ -85,6 +90,25 @@ describe('userLogic', () => {
                 expect(Object.keys(sessionStorage)).toEqual(['other-session-state'])
             }
         )
+
+        it.each([
+            ['fails', () => Promise.reject(new Error('offline'))],
+            ['never answers', () => new Promise<void>(() => {})],
+        ])('still logs out when stopping browser push %s', async (_, stop) => {
+            jest.useFakeTimers()
+            try {
+                const submit = jest.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {})
+                jest.mocked(stopBrowserPush).mockImplementation(stop)
+
+                userLogic.actions.logout()
+                await jest.advanceTimersByTimeAsync(2000)
+
+                expect(stopBrowserPush).toHaveBeenCalledTimes(1)
+                expect(submit).toHaveBeenCalledTimes(1)
+            } finally {
+                jest.useRealTimers()
+            }
+        })
 
         it('clears this tab’s session copy when another tab removes the shared draft', () => {
             const draft = sqlEditorDraftStorage(MOCK_DEFAULT_USER.uuid, 1, 'new')!

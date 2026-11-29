@@ -19,6 +19,7 @@ from products.notifications.backend.web_push import (
     enqueue_web_push,
     has_web_push_subscriptions,
     register_web_push_subscription,
+    remove_web_push_subscription,
     vapid_public_key,
 )
 
@@ -31,6 +32,7 @@ __all__ = [
     "publish_resource_edited",
     "publish_resources_edited",
     "register_web_push_subscription",
+    "remove_web_push_subscription",
     "vapid_public_key",
     "NotificationData",
     "NotificationResourceType",

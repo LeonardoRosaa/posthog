@@ -126,6 +126,14 @@ export interface WebPushConfigApi {
     vapid_public_key: string | null
 }
 
+export interface WebPushUnsubscribeApi {
+    /**
+     * The push service URL of the browser to remove, from PushSubscription.endpoint. Only the signed-in user's own subscription with this endpoint is removed.
+     * @maxLength 1024
+     */
+    endpoint: string
+}
+
 export type NotificationsListParams = {
     /**
      * When true, return only notifications the recipient has archived; otherwise return only non-archived notifications (the default)
