@@ -88,6 +88,44 @@ export interface BulkNotificationIdsRequestApi {
     notification_ids: string[]
 }
 
+export interface WebPushSubscriptionKeysApi {
+    /**
+     * The browser's P-256 public key, base64url encoded, from PushSubscription.toJSON().
+     * @maxLength 128
+     */
+    p256dh: string
+    /**
+     * The browser's authentication secret, base64url encoded, from PushSubscription.toJSON().
+     * @maxLength 64
+     */
+    auth: string
+}
+
+export interface WebPushSubscriptionCreateApi {
+    /**
+     * The push service URL from PushSubscription.toJSON(). Only the browser push services are accepted.
+     * @maxLength 1024
+     */
+    endpoint: string
+    /** The keys from PushSubscription.toJSON(). */
+    keys: WebPushSubscriptionKeysApi
+}
+
+export interface WebPushSubscriptionApi {
+    /** ID of the stored subscription. */
+    id: string
+    /** When this browser first subscribed. */
+    created_at: string
+}
+
+export interface WebPushConfigApi {
+    /**
+     * The application server key to pass to PushManager.subscribe(), base64url encoded. Null when Web Push is not configured on this instance.
+     * @nullable
+     */
+    vapid_public_key: string | null
+}
+
 export type NotificationsListParams = {
     /**
      * When true, return only notifications the recipient has archived; otherwise return only non-archived notifications (the default)

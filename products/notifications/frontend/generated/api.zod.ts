@@ -41,3 +41,33 @@ export const NotificationsMarkUnreadBulkCreateBody = /* @__PURE__ */ zod.object(
             'UUIDs of notification events to mark in bulk (max 500). Events the user is not a recipient of are silently skipped.'
         ),
 })
+
+/**
+ * The browsers where the signed-in user receives Web Push notifications. A subscription
+ * belongs to the user, not to a project.
+ * @summary Register this browser for Web Push notifications
+ */
+export const webPushSubscriptionsCreateBodyEndpointMax = 1024
+
+export const webPushSubscriptionsCreateBodyKeysOneP256dhMax = 128
+
+export const webPushSubscriptionsCreateBodyKeysOneAuthMax = 64
+
+export const WebPushSubscriptionsCreateBody = /* @__PURE__ */ zod.object({
+    endpoint: zod
+        .url()
+        .max(webPushSubscriptionsCreateBodyEndpointMax)
+        .describe('The push service URL from PushSubscription.toJSON(). Only the browser push services are accepted.'),
+    keys: zod
+        .object({
+            p256dh: zod
+                .string()
+                .max(webPushSubscriptionsCreateBodyKeysOneP256dhMax)
+                .describe("The browser's P-256 public key, base64url encoded, from PushSubscription.toJSON()."),
+            auth: zod
+                .string()
+                .max(webPushSubscriptionsCreateBodyKeysOneAuthMax)
+                .describe("The browser's authentication secret, base64url encoded, from PushSubscription.toJSON()."),
+        })
+        .describe('The keys from PushSubscription.toJSON().'),
+})

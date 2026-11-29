@@ -9,6 +9,7 @@ import { userLogic } from 'scenes/userLogic'
 
 import { TeamBasicType } from '~/types'
 
+import { BrowserNotificationsButton } from './BrowserNotificationsButton'
 import { PostHogAINotificationsSwitch } from './PostHogAINotificationsSwitch'
 import { QuillRealtimeNotificationPreferences } from './QuillRealtimeNotificationPreferences'
 import { ProjectState, realtimeNotificationPreferencesLogic } from './realtimeNotificationPreferencesLogic'
@@ -28,7 +29,12 @@ export function RealtimeNotificationPreferences(): JSX.Element {
     const handleToggleProject = (teamId: number, state: ProjectState): void =>
         updateRealtimeNotificationForProject(teamId, activeTypes, state === 'off')
 
-    const posthogAISwitch = posthogAIWebNotifications ? <PostHogAINotificationsSwitch /> : null
+    const posthogAISwitch = posthogAIWebNotifications ? (
+        <div className="flex flex-col gap-2">
+            <PostHogAINotificationsSwitch />
+            <BrowserNotificationsButton />
+        </div>
+    ) : null
 
     if (todayRailNav) {
         return (

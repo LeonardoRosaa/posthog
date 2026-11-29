@@ -12,6 +12,9 @@ import type {
     BulkNotificationIdsRequestApi,
     NotificationsListParams,
     PaginatedNotificationEventListApi,
+    WebPushConfigApi,
+    WebPushSubscriptionApi,
+    WebPushSubscriptionCreateApi,
 } from './api.schemas'
 
 export const getNotificationsListUrl = (projectId: string, params?: NotificationsListParams) => {
@@ -165,6 +168,43 @@ export const getNotificationsUnreadCountRetrieveUrl = (projectId: string) => {
 
 export const notificationsUnreadCountRetrieve = async (projectId: string, options?: RequestInit): Promise<void> => {
     return apiMutator<void>(getNotificationsUnreadCountRetrieveUrl(projectId), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getWebPushSubscriptionsCreateUrl = () => {
+    return `/api/web_push_subscriptions/`
+}
+
+/**
+ * The browsers where the signed-in user receives Web Push notifications. A subscription
+ * belongs to the user, not to a project.
+ * @summary Register this browser for Web Push notifications
+ */
+export const webPushSubscriptionsCreate = async (
+    webPushSubscriptionCreateApi: WebPushSubscriptionCreateApi,
+    options?: RequestInit
+): Promise<WebPushSubscriptionApi> => {
+    return apiMutator<WebPushSubscriptionApi>(getWebPushSubscriptionsCreateUrl(), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(webPushSubscriptionCreateApi),
+    })
+}
+
+export const getWebPushSubscriptionsConfigRetrieveUrl = () => {
+    return `/api/web_push_subscriptions/config/`
+}
+
+/**
+ * The browsers where the signed-in user receives Web Push notifications. A subscription
+ * belongs to the user, not to a project.
+ * @summary Get the key browsers subscribe to Web Push with
+ */
+export const webPushSubscriptionsConfigRetrieve = async (options?: RequestInit): Promise<WebPushConfigApi> => {
+    return apiMutator<WebPushConfigApi>(getWebPushSubscriptionsConfigRetrieveUrl(), {
         ...options,
         method: 'GET',
     })
