@@ -1,4 +1,4 @@
-import { BindLogic, useActions, useValues } from 'kea'
+import { BindLogic, useActions, useMountedLogic, useValues } from 'kea'
 import { router } from 'kea-router'
 import React, { Suspense } from 'react'
 
@@ -52,6 +52,7 @@ import { Intro } from './Intro'
 import { mainFocusUrl } from './mainFocusUrl'
 import { MaxLogicProps, maxLogic } from './maxLogic'
 import { MaxThreadLogicProps, maxThreadLogic } from './maxThreadLogic'
+import { posthogAiNotificationClickLogic } from './posthogAiNotificationClickLogic'
 import { SandboxComposerSurfaces, Thread } from './Thread'
 
 const ReportAiPanel = lazyWithRetry(() =>
@@ -103,6 +104,7 @@ export const scene: SceneExport<MaxProps> = {
 }
 
 export function Max({ tabId }: MaxProps): JSX.Element {
+    useMountedLogic(posthogAiNotificationClickLogic)
     // `paramsToProps` builds the scene logic's props, and the app spreads only the route's path
     // params into the component. `/ai` declares none and carries the task in its query string, so
     // the selected task has to come from the router here or every task link opens the composer.
