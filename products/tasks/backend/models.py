@@ -4908,7 +4908,8 @@ class TaskPresence(TeamScopedRootMixin):
     """Per-device 'this user is actively watching this task' beacon.
 
     Created/refreshed by the desktop and mobile PostHog Desktop clients while a
-    task screen is foregrounded. The push fanout consults this table to skip
+    task screen is foregrounded, and by the web app while a PostHog AI chat is
+    on screen in a visible, focused tab. The push fanout consults this table to skip
     devices that are demonstrably already watching the task, so we don't fire
     phantom notifications at a phone while the user is mid-conversation with
     the agent on their laptop.
@@ -4930,14 +4931,16 @@ class TaskPresence(TeamScopedRootMixin):
     team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="+")
     user = models.ForeignKey("posthog.User", on_delete=models.CASCADE, related_name="+")
-    # Identifies the device that's watching. Push fanout joins on this FK to
-    # decide which tokens to suppress, and CASCADE means unregistering the push
-    # token automatically clears the presence too.
+    # CASCADE means unregistering the push token automatically clears the presence too.
+    # Null on web rows, which use `web_client_id`.
     push_token = models.ForeignKey(
         "posthog.UserPushToken",
         on_delete=models.CASCADE,
         related_name="+",
+        null=True,
     )
+    # Per-tab, so closing one of two tabs on the same chat doesn't clear the other's presence.
+    web_client_id = models.UUIDField(null=True)
     last_seen_at = models.DateTimeField(auto_now=True)
     expires_at = models.DateTimeField(db_index=True)
 
@@ -4948,10 +4951,15 @@ class TaskPresence(TeamScopedRootMixin):
                 fields=["task", "push_token"],
                 name="task_presence_task_push_token_unique",
             ),
+            models.UniqueConstraint(
+                fields=["task", "user", "web_client_id"],
+                name="task_presence_task_user_web_client_unique",
+            ),
         ]
 
-    def __str__(self):
-        return f"Presence: user {self.user_id} on task {self.task_id} via device {self.push_token_id}"
+    def __str__(self) -> str:
+        device = self.push_token_id or f"web {self.web_client_id}"
+        return f"Presence: user {self.user_id} on task {self.task_id} via device {device}"
 
 
 @receiver(post_delete, sender=TaskSession)

@@ -389,6 +389,7 @@ __all__ = [
     "can_bill_plan_unattended",
     "unattended_model_access_state",
     "beacon_task_presence",
+    "beacon_task_web_presence",
     "bootstrap_task_run",
     "MAX_SANDBOX_TTL_SECONDS",
     "SANDBOX_REPOSITORIES_ROOT",
@@ -476,6 +477,7 @@ __all__ = [
     "is_task_controllable_by_user",
     "is_valid_sandbox_env_var_key",
     "leave_task_presence",
+    "leave_task_web_presence",
     "list_sandbox_custom_images",
     "list_sandbox_environments",
     "sandbox_custom_images_enabled",
@@ -11418,6 +11420,35 @@ def leave_task_presence(task_id: str | UUID, team_id: int, user_id: int | None, 
     if task is None:
         return "not_found"
     TaskPresence.objects.filter(task=task, push_token_id=device_id, user_id=user_id).delete()
+    return "ok"
+
+
+def beacon_task_web_presence(task_id: str | UUID, team_id: int, user_id: int | None, *, client_id: UUID) -> str:
+    """Idempotent upsert of a presence row for a web tab watching a task, with no push token.
+
+    Returns ``"not_found"`` when the task isn't visible to the caller, else ``"ok"``.
+    """
+    from products.tasks.backend.logic.web_presence import beacon_web_presence  # noqa: PLC0415
+
+    if user_id is None:
+        return "not_found"
+    task = _visible_task_qs(team_id, user_id).filter(id=task_id).first()
+    if task is None:
+        return "not_found"
+    beacon_web_presence(task, user_id, client_id)
+    return "ok"
+
+
+def leave_task_web_presence(task_id: str | UUID, team_id: int, user_id: int | None, *, client_id: UUID) -> str:
+    """Best-effort delete of a web tab's presence row. ``"not_found"`` if the task isn't visible, else ``"ok"``."""
+    from products.tasks.backend.logic.web_presence import leave_web_presence  # noqa: PLC0415
+
+    if user_id is None:
+        return "not_found"
+    task = _visible_task_qs(team_id, user_id).filter(id=task_id).first()
+    if task is None:
+        return "not_found"
+    leave_web_presence(task, user_id, client_id)
     return "ok"
 
 

@@ -14,6 +14,7 @@ import { RunSurface } from 'products/posthog_ai/frontend/api/runSurface'
 
 import { QuillTaskComposerSkeleton } from '../../../components/quill/QuillTaskComposerSkeleton'
 import { RunEscapeBoundary, type RunEscapeBoundaryProps } from '../../../components/RunEscapeBoundary'
+import { useChatPresence } from '../../../hooks/useChatPresence'
 import { useForegroundStream } from '../../../hooks/useForegroundStream'
 import { useThreadSkin } from '../../../hooks/useThreadSkin'
 import { resolveRunStreamKey } from '../../../logics/retainedLogics'
@@ -160,6 +161,7 @@ function TaskRunChatContent({
     // foreground stream (same key resolution as `RunSurface.Root`). A read-only staff view omits the
     // composer and could never answer a forced prompt, so it stays a background consumer.
     useForegroundStream(readOnly ? null : (logicProps.streamKey ?? logicProps.runId))
+    useChatPresence(readOnly ? null : logicProps.taskId)
     return (
         // `RunSurface.Root` and `runInteractionLogic` deliberately share the same stream key (`streamKey ?? runId`,
         // resolved inside each): the composer slot's gating must read the exact stream the thread renders. The

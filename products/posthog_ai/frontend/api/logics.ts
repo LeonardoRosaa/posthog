@@ -82,6 +82,10 @@ export { getToolOutputRecord } from '../utils/getToolOutputRecord'
 export { foregroundStreamLogic } from '../logics/foregroundStreamLogic'
 export { useForegroundStream } from '../hooks/useForegroundStream'
 export { useMcpToolApplyBack } from '../hooks/useMcpToolApplyBack'
+
+// --- Chat presence (headless) ---
+export { chatPresenceLogic } from '../logics/chatPresenceLogic'
+export { useChatPresence } from '../hooks/useChatPresence'
 export type { ApplyOn, McpToolApplyContext, UseMcpToolApplyBackOptions } from '../hooks/useMcpToolApplyBack'
 
 // --- Composer seed hand-off (headless) ---

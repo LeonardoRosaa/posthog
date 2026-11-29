@@ -166,6 +166,83 @@ class PresenceAPITestCase(TestCase):
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
 
+class WebPresenceAPITestCase(TestCase):
+    def setUp(self) -> None:
+        self.organization = Organization.objects.create(name="Test Org")
+        self.team = Team.objects.create(organization=self.organization, name="Test Team")
+        self.user = User.objects.create_user(email="web@example.com", first_name="W", password="password")
+        self.organization.members.add(self.user)
+        self.task = Task.objects.create(
+            team=self.team,
+            created_by=self.user,
+            title="A Task",
+            description="d",
+            origin_product=Task.OriginProduct.USER_CREATED,
+        )
+        self.client_id = "11111111-1111-4111-8111-111111111111"
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+        flag_patcher = patch("posthoganalytics.feature_enabled", side_effect=_flag_check_factory())
+        flag_patcher.start()
+        self.addCleanup(flag_patcher.stop)
+
+    def _url(self, suffix: str = "") -> str:
+        return f"/api/projects/{self.team.id}/tasks/{self.task.id}/web_presence/{suffix}"
+
+    def _rows(self):
+        return TaskPresence.objects.unscoped().filter(task=self.task, web_client_id=self.client_id)
+
+    def test_beacon_without_push_token_creates_and_refreshes_one_row(self) -> None:
+        for _ in range(2):
+            response = self.client.post(self._url(), {"client_id": self.client_id}, format="json")
+            self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        presence = self._rows().get()
+        self.assertIsNone(presence.push_token_id)
+        self.assertEqual(presence.user_id, self.user.id)
+        self.assertGreater(presence.expires_at, timezone.now())
+
+    def test_leave_accepts_a_send_beacon_form_post_with_csrf(self) -> None:
+        self.client.post(self._url(), {"client_id": self.client_id}, format="json")
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        csrf_client.force_login(self.user)
+        token = "a" * 32
+        csrf_client.cookies["posthog_csrftoken"] = token
+
+        response = csrf_client.post(
+            self._url("leave/"),
+            {"client_id": self.client_id, "csrfmiddlewaretoken": token},
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(self._rows().exists())
+
+    def test_leave_without_csrf_token_is_rejected(self) -> None:
+        self.client.post(self._url(), {"client_id": self.client_id}, format="json")
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        csrf_client.force_login(self.user)
+
+        response = csrf_client.post(self._url("leave/"), {"client_id": self.client_id}, format="multipart")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(self._rows().exists())
+
+    def test_beacon_on_inaccessible_task_returns_404(self) -> None:
+        owner = User.objects.create_user(email="web-owner@example.com", first_name="To", password="x")
+        self.organization.members.add(owner)
+        self.task = Task.objects.create(
+            team=self.team,
+            created_by=owner,
+            title="Not Yours",
+            description="d",
+            origin_product=Task.OriginProduct.USER_CREATED,
+        )
+        response = self.client.post(self._url(), {"client_id": self.client_id}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertFalse(TaskPresence.objects.unscoped().exists())
+
+
 class PresenceFanoutSuppressionTestCase(TestCase):
     """``send_user_push`` is dispatched via ``transaction.on_commit``; the test
     wraps dispatch in ``captureOnCommitCallbacks(execute=True)`` so the callback
@@ -219,6 +296,7 @@ class PresenceFanoutSuppressionTestCase(TestCase):
             ("both_devices_watching_suppresses_all", "both_active", "all"),
             ("only_expired_presence_suppresses_none", "expired_only", "none"),
             ("presence_on_other_task_suppresses_none", "other_task_only", "none"),
+            ("web_presence_without_push_token_suppresses_all", "web_active", "all"),
         ]
     )
     @patch("products.tasks.backend.push_dispatcher.send_user_push.delay")
@@ -228,6 +306,14 @@ class PresenceFanoutSuppressionTestCase(TestCase):
         elif scenario == "both_active":
             self._present(self.device_a, expires_in=timedelta(seconds=30))
             self._present(self.device_b, expires_in=timedelta(seconds=30))
+        elif scenario == "web_active":
+            TaskPresence(
+                team=self.team,
+                task=self.task,
+                user=self.user,
+                web_client_id="22222222-2222-4222-8222-222222222222",
+                expires_at=timezone.now() + timedelta(seconds=30),
+            ).save()
         elif scenario == "expired_only":
             self._present(self.device_a, expires_in=-timedelta(seconds=1))
         elif scenario == "other_task_only":
