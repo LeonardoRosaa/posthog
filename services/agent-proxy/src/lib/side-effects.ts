@@ -256,6 +256,7 @@ function fireCallback(
         releaseClaim?: () => Promise<void>
         turnCompleted?: boolean
         turnSucceeded?: boolean
+        turnStopReason?: string | null
         activityStarted?: boolean
         budgetSteer?: { sequence: number; timestamp?: string; params: Record<string, unknown> }
         processKilled?: { sequence: number; payload: ProcessKilledPayload }
@@ -266,6 +267,7 @@ function fireCallback(
         releaseClaim,
         turnCompleted,
         turnSucceeded,
+        turnStopReason,
         activityStarted,
         budgetSteer,
         processKilled,
@@ -301,6 +303,7 @@ function fireCallback(
         team_id: teamId,
         turn_completed: turnCompleted,
         turn_succeeded: turnSucceeded,
+        turn_stop_reason: turnStopReason,
         activity_started: activityStarted,
     })
 
@@ -534,6 +537,7 @@ export async function heartbeatWorkflowIfNeeded(
             fireCallback(runId, 'awaiting_input', false, taskId, teamId, originalToken, config, {
                 turnCompleted: !isIdleResumeTurnComplete(event),
                 turnSucceeded: turnCompletedSuccessfully(event),
+                turnStopReason: turnStopReason(event),
             })
         }
         return

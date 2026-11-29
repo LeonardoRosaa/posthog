@@ -5508,6 +5508,17 @@ class AgentProxyCallbackRequestSerializer(serializers.Serializer):
             "False for any other stop reason."
         ),
     )
+    turn_stop_reason = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=64,
+        default=None,
+        help_text=(
+            "The stop reason 'awaiting_input' reports for the turn, such as 'end_turn' or 'cancelled'. "
+            "A 'cancelled' turn was stopped by the user and sends no turn-completed notification."
+        ),
+    )
     task_id = serializers.CharField(
         max_length=36,
         help_text="UUID of the Task that owns this run. Must match the JWT claim.",

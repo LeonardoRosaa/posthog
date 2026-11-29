@@ -1024,14 +1024,21 @@ class TestRelaySandboxEventsErrorHandling:
         assert redis_stream.claim_first_agent_activity.await_count == 2
 
     @pytest.mark.parametrize(
-        ("event", "turn_failed", "turn_completed", "turn_succeeded"),
+        ("event", "turn_failed", "turn_completed", "turn_succeeded", "pushed"),
         [
-            ({"type": "pi_event", "event": {"type": "turn_completed", "stopReason": "error"}}, True, False, False),
+            (
+                {"type": "pi_event", "event": {"type": "turn_completed", "stopReason": "error"}},
+                True,
+                False,
+                False,
+                False,
+            ),
             (
                 {"type": "notification", "notification": {"method": TURN_COMPLETE_METHOD}},
                 False,
                 True,
                 False,
+                True,
             ),
             (
                 {
@@ -1041,6 +1048,7 @@ class TestRelaySandboxEventsErrorHandling:
                 False,
                 True,
                 True,
+                True,
             ),
             (
                 {
@@ -1048,6 +1056,17 @@ class TestRelaySandboxEventsErrorHandling:
                     "notification": {"method": TURN_COMPLETE_METHOD, "params": {"stopReason": "idle_resume"}},
                 },
                 False,
+                False,
+                False,
+                False,
+            ),
+            (
+                {
+                    "type": "notification",
+                    "notification": {"method": TURN_COMPLETE_METHOD, "params": {"stopReason": "cancelled"}},
+                },
+                False,
+                True,
                 False,
                 False,
             ),
@@ -1060,6 +1079,7 @@ class TestRelaySandboxEventsErrorHandling:
         turn_failed: bool,
         turn_completed: bool,
         turn_succeeded: bool,
+        pushed: bool,
     ) -> None:
         redis_stream = SimpleNamespace(
             write_event=AsyncMock(),
@@ -1139,7 +1159,7 @@ class TestRelaySandboxEventsErrorHandling:
                 call("agent_state_changed", arg=False),
                 call("agent_turn_completed", arg=turn_succeeded),
             ]
-        if turn_completed:
+        if pushed:
             notify.assert_called_once_with(task_run)
         else:
             notify.assert_not_called()

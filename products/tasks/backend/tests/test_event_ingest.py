@@ -619,7 +619,14 @@ class TestTaskRunEventIngest(TestCase):
         self.assertEqual(body["accepted"], 1)
         self.assertEqual(self._read_notification_methods(), ["session/update"])
 
-    @parameterized.expand([("omitted", None), ("completed", "end_turn"), ("idle_resume", "idle_resume")])
+    @parameterized.expand(
+        [
+            ("omitted", None),
+            ("completed", "end_turn"),
+            ("idle_resume", "idle_resume"),
+            ("user_cancelled", "cancelled"),
+        ]
+    )
     @override_settings(SANDBOX_JWT_PRIVATE_KEY=TEST_RSA_PRIVATE_KEY)
     def test_turn_complete_ingest_notifies_interactive_run(self, _name: str, stop_reason: str | None) -> None:
         self.task.created_by = User.objects.create_user("ingest-push@posthog.com", None, "Ingest")
@@ -654,7 +661,7 @@ class TestTaskRunEventIngest(TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["accepted"], 1)
         signal_turn_completed.assert_called_once()
-        if stop_reason == "idle_resume":
+        if stop_reason in ("idle_resume", "cancelled"):
             notify_turn_completed.assert_not_called()
         else:
             notify_turn_completed.assert_called_once()

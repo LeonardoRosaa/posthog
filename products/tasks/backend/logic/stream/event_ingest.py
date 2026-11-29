@@ -54,6 +54,7 @@ from ee.hogai.sandbox import (
     is_turn_complete,
     pi_turn_error,
     turn_completed_successfully,
+    turn_stop_reason,
 )
 
 logger = structlog.get_logger(__name__)
@@ -619,6 +620,7 @@ async def _heartbeat_workflow_if_needed(redis_stream: TaskRunRedisStream, run_id
                 run_id,
                 succeeded=turn_completed_successfully(event),
                 turn_completed=not is_idle_resume_turn_complete(event),
+                stop_reason=turn_stop_reason(event),
             )
         return
 
@@ -671,13 +673,17 @@ def _signal_agent_boot_milestone(
     return task_run.signal_agent_boot_milestone(milestone)
 
 
-async def _dispatch_turn_completed(run_id: str, *, succeeded: bool = False, turn_completed: bool = True) -> None:
+async def _dispatch_turn_completed(
+    run_id: str, *, succeeded: bool = False, turn_completed: bool = True, stop_reason: str | None = None
+) -> None:
     await sync_to_async(_dispatch_turn_completed_sync, thread_sensitive=True)(
-        run_id, succeeded=succeeded, turn_completed=turn_completed
+        run_id, succeeded=succeeded, turn_completed=turn_completed, stop_reason=stop_reason
     )
 
 
-def _dispatch_turn_completed_sync(run_id: str, *, succeeded: bool = False, turn_completed: bool = True) -> None:
+def _dispatch_turn_completed_sync(
+    run_id: str, *, succeeded: bool = False, turn_completed: bool = True, stop_reason: str | None = None
+) -> None:
     if not settings.TEST:
         close_old_connections()
 
@@ -688,7 +694,7 @@ def _dispatch_turn_completed_sync(run_id: str, *, succeeded: bool = False, turn_
         return
 
     task_run.signal_agent_turn_completed(succeeded=succeeded)
-    dispatch_turn_completed(task_run, turn_completed=turn_completed)
+    dispatch_turn_completed(task_run, turn_completed=turn_completed, stop_reason=stop_reason)
 
 
 def _notify_awaiting_input(run_id: str, request_id: str) -> None:

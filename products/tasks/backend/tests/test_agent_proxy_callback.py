@@ -332,13 +332,24 @@ class TestAgentProxyCallback(TestCase):
         self.assertTrue(response.json()["dispatched"])
         signal_milestone.assert_called_once_with(milestone)
 
-    @parameterized.expand([("omitted", None), ("completed", True), ("idle_resume", False)])
-    def test_awaiting_input_dispatches_for_interactive_run(self, _name: str, turn_completed: bool | None) -> None:
+    @parameterized.expand(
+        [
+            ("omitted", None, None),
+            ("completed", True, "end_turn"),
+            ("idle_resume", False, None),
+            ("user_cancelled", True, "cancelled"),
+        ]
+    )
+    def test_awaiting_input_dispatches_for_interactive_run(
+        self, _name: str, turn_completed: bool | None, turn_stop_reason: str | None
+    ) -> None:
         TaskRun.objects.filter(id=self.task_run.id).update(status=TaskRun.Status.COMPLETED)
         run = self.task.create_run(mode="interactive")
         body = self._body(kind="awaiting_input", agent_active=False)
         if turn_completed is not None:
             body["turn_completed"] = turn_completed
+        if turn_stop_reason is not None:
+            body["turn_stop_reason"] = turn_stop_reason
         metric = "posthog_tasks_turn_completed_suppressed_total"
         labels = {"reason": "idle_resume"}
         suppressed_before = REGISTRY.get_sample_value(metric, labels) or 0
@@ -354,7 +365,7 @@ class TestAgentProxyCallback(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["dispatched"], turn_completed is not False)
         signal_turn_completed.assert_called_once()
-        if turn_completed is False:
+        if turn_completed is False or turn_stop_reason == "cancelled":
             notify.assert_not_called()
         else:
             notify.assert_called_once()

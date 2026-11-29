@@ -201,7 +201,11 @@ class AgentProxyCallbackDispatcher:
         if task_run is None:
             return CallbackOutcome()
         task_run.signal_agent_turn_completed(succeeded=self.callback.data["turn_succeeded"])
-        dispatched = dispatch_turn_completed(task_run, turn_completed=self.callback.data["turn_completed"])
+        dispatched = dispatch_turn_completed(
+            task_run,
+            turn_completed=self.callback.data["turn_completed"],
+            stop_reason=self.callback.data.get("turn_stop_reason"),
+        )
         return CallbackOutcome(dispatched=dispatched)
 
     def _permission_requested(self) -> CallbackOutcome:

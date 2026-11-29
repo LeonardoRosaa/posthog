@@ -76,6 +76,7 @@ from ee.hogai.sandbox import (
     pi_turn_error,
     turn_complete_trace_id,
     turn_completed_successfully,
+    turn_stop_reason,
 )
 
 logger = structlog.get_logger(__name__)
@@ -662,6 +663,7 @@ async def _relay_loop(
                                             _safe_dispatch_turn_completed,
                                             task_run,
                                             turn_completed=not is_idle_resume_turn_complete(event_data),
+                                            stop_reason=turn_stop_reason(event_data),
                                         )
                                     )
                                 if (
@@ -1121,7 +1123,9 @@ def _is_terminal_event(event_data: dict) -> bool:
     return method in TERMINAL_NOTIFICATION_METHODS
 
 
-def _safe_dispatch_turn_completed(task_run: TaskRunModel, *, turn_completed: bool = True) -> None:
+def _safe_dispatch_turn_completed(
+    task_run: TaskRunModel, *, turn_completed: bool = True, stop_reason: str | None = None
+) -> None:
     """Schedule a notification when an interactive run finishes a turn.
 
     Must be called via ``asyncio.to_thread`` (as the caller does) because the
@@ -1130,7 +1134,7 @@ def _safe_dispatch_turn_completed(task_run: TaskRunModel, *, turn_completed: boo
     dispatch never bubbles into the relay loop.
     """
     try:
-        dispatch_turn_completed(task_run, turn_completed=turn_completed)
+        dispatch_turn_completed(task_run, turn_completed=turn_completed, stop_reason=stop_reason)
     except Exception:
         logger.warning(
             "relay_sandbox_events_push_dispatch_failed",

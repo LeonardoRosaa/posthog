@@ -1585,29 +1585,46 @@ describe('ingest-handler', () => {
                     notification: { method: '_posthog/turn_complete', params: { stopReason: 'end_turn' } },
                 },
                 true,
+                'end_turn',
+            ],
+            [
+                'a turn the user stopped',
+                {
+                    type: 'notification',
+                    notification: { method: '_posthog/turn_complete', params: { stopReason: 'cancelled' } },
+                },
+                false,
+                'cancelled',
             ],
             [
                 'a turn-complete event without end_turn',
                 { type: 'notification', notification: { method: '_posthog/turn_complete' } },
                 false,
+                null,
             ],
-        ])('sets agent inactive and fires awaiting_input for %s', async (_label, event, expectedSucceeded) => {
-            const fired: { kind: string; turn_succeeded?: boolean }[] = []
-            const originalFetch = global.fetch
-            global.fetch = vi.fn(async (_, init) => {
-                fired.push(JSON.parse(String((init as RequestInit).body)))
-                return new Response('', { status: 200 })
-            }) as typeof fetch
+        ])(
+            'sets agent inactive and fires awaiting_input for %s',
+            async (_label, event, expectedSucceeded, expectedStopReason) => {
+                const fired: { kind: string; turn_succeeded?: boolean; turn_stop_reason?: string | null }[] = []
+                const originalFetch = global.fetch
+                global.fetch = vi.fn(async (_, init) => {
+                    fired.push(JSON.parse(String((init as RequestInit).body)))
+                    return new Response('', { status: 200 })
+                }) as typeof fetch
 
-            const config = makeConfig({ djangoCallbackBaseUrl: 'http://django' })
-            await heartbeatWorkflowIfNeeded(redisStream, RUN_ID, event, TASK_ID, TEAM_ID, 'tok', config)
+                const config = makeConfig({ djangoCallbackBaseUrl: 'http://django' })
+                await heartbeatWorkflowIfNeeded(redisStream, RUN_ID, event, TASK_ID, TEAM_ID, 'tok', config)
 
-            expect(await redisStream.getAgentActive()).toBe(false)
-            await new Promise((r) => setTimeout(r, 0))
-            expect(fired.find((f) => f.kind === 'awaiting_input')?.turn_succeeded).toBe(expectedSucceeded)
+                expect(await redisStream.getAgentActive()).toBe(false)
+                await new Promise((r) => setTimeout(r, 0))
+                expect(fired.find((f) => f.kind === 'awaiting_input')).toMatchObject({
+                    turn_succeeded: expectedSucceeded,
+                    turn_stop_reason: expectedStopReason,
+                })
 
-            global.fetch = originalFetch
-        })
+                global.fetch = originalFetch
+            }
+        )
 
         it.each([
             ['a normal pi turn_completed', { type: 'pi_event', event: { type: 'turn_completed' } }, 'awaiting_input'],
