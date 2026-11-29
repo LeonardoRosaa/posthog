@@ -5515,8 +5515,9 @@ class AgentProxyCallbackRequestSerializer(serializers.Serializer):
         max_length=64,
         default=None,
         help_text=(
-            "The stop reason 'awaiting_input' reports for the turn, such as 'end_turn' or 'cancelled'. "
-            "A 'cancelled' turn was stopped by the user and sends no turn-completed notification."
+            "The agent's stop reason for the turn that 'awaiting_input' reports, such as 'end_turn', "
+            "'max_tokens' or 'cancelled'. 'cancelled' means the user stopped the turn, so no turn-completed "
+            "notification is sent. Any other value, or no value, counts as a finished turn."
         ),
     )
     task_id = serializers.CharField(
