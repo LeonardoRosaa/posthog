@@ -125,8 +125,6 @@ export const productActivityDescribers: Partial<Record<ActivityScope, () => Prom
         import('scenes/data-management/dataManagementDescribers').then(
             (module) => module.dataManagementActivityDescriber
         ),
-    [ActivityScope.REPLAY]: () =>
-        import('scenes/session-recordings/activityDescription').then((module) => module.replayActivityDescriber),
     [ActivityScope.SIGNAL_SCOUT_CONFIG]: () =>
         import('../../products/signals/frontend/activityDescriber').then(
             (module) => module.signalScoutConfigActivityDescriber

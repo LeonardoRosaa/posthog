@@ -1,0 +1,189 @@
+[
+  {
+    "name": "opens at the clicked recording",
+    "ok": true,
+    "detail": {
+      "pos": 1,
+      "header": "Recording 2 of 4\n· ada@example.com",
+      "browserFs": false,
+      "fsIsPlayer": false,
+      "playerFsButton": "enter",
+      "nav": []
+    }
+  },
+  {
+    "name": "P moves to the first recording",
+    "ok": true,
+    "detail": 0
+  },
+  {
+    "name": "previous tooltip at the first recording",
+    "ok": true,
+    "detail": "This is the first recording"
+  },
+  {
+    "name": "F enters native fullscreen on the player, header hidden",
+    "ok": true,
+    "detail": {
+      "pos": 0,
+      "header": null,
+      "browserFs": true,
+      "fsIsPlayer": true,
+      "playerFsButton": "exit",
+      "nav": [
+        "previous:{\"source\":\"persons_modal\"}"
+      ]
+    }
+  },
+  {
+    "name": "N in fullscreen moves and stays fullscreen",
+    "ok": true,
+    "detail": {
+      "pos": 1,
+      "header": null,
+      "browserFs": true,
+      "fsIsPlayer": true,
+      "playerFsButton": "exit",
+      "nav": [
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}"
+      ]
+    }
+  },
+  {
+    "name": "P in fullscreen moves and stays fullscreen",
+    "ok": true,
+    "detail": {
+      "pos": 0,
+      "header": null,
+      "browserFs": true,
+      "fsIsPlayer": true,
+      "playerFsButton": "exit",
+      "nav": [
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+        "previous:{\"source\":\"persons_modal\"}"
+      ]
+    }
+  },
+  {
+    "name": "auto-advance in fullscreen moves and stays fullscreen",
+    "ok": true,
+    "detail": {
+      "pos": 1,
+      "header": null,
+      "browserFs": true,
+      "fsIsPlayer": true,
+      "playerFsButton": "exit",
+      "nav": [
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":true,\"source\":\"persons_modal\"}"
+      ]
+    }
+  },
+  {
+    "name": "one F after moves leaves fullscreen and the header returns",
+    "ok": true,
+    "detail": {
+      "pos": 1,
+      "header": "Recording 2 of 4\n· ada@example.com",
+      "browserFs": false,
+      "fsIsPlayer": false,
+      "playerFsButton": "enter",
+      "nav": [
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":true,\"source\":\"persons_modal\"}"
+      ]
+    }
+  },
+  {
+    "name": "Escape after a move leaves fullscreen and the header returns",
+    "ok": true,
+    "detail": {
+      "pos": 2,
+      "header": "Recording 3 of 4\n· cy@example.com",
+      "browserFs": false,
+      "fsIsPlayer": false,
+      "playerFsButton": "enter",
+      "nav": [
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":true,\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}"
+      ]
+    }
+  },
+  {
+    "name": "next tooltip at the last recording",
+    "ok": true,
+    "detail": "This is the last recording"
+  },
+  {
+    "name": "closing the player clears the list",
+    "ok": true,
+    "detail": true
+  },
+  {
+    "name": "reopening from another row starts a new list there",
+    "ok": true,
+    "detail": {
+      "pos": 0,
+      "header": "Recording 1 of 4\n· ada@example.com",
+      "browserFs": false,
+      "fsIsPlayer": false,
+      "playerFsButton": "enter",
+      "nav": [
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+        "previous:{\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":true,\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+        "next:{\"automatic\":false,\"source\":\"persons_modal\"}"
+      ]
+    }
+  },
+  {
+    "name": "event log",
+    "ok": true,
+    "detail": [
+      "previous:{\"source\":\"persons_modal\"}",
+      "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+      "previous:{\"source\":\"persons_modal\"}",
+      "next:{\"automatic\":true,\"source\":\"persons_modal\"}",
+      "next:{\"automatic\":false,\"source\":\"persons_modal\"}",
+      "next:{\"automatic\":false,\"source\":\"persons_modal\"}"
+    ]
+  },
+  {
+    "name": "header says \"loaded\" when more people can be loaded",
+    "ok": true,
+    "detail": "Recording 4 of 4 loaded\n· dee@example.com"
+  },
+  {
+    "name": "next tooltip names the persons modal row label",
+    "ok": true,
+    "detail": {
+      "tip": "Load more persons in the list to see more recordings",
+      "loadMoreButton": "Load more persons"
+    }
+  },
+  {
+    "name": "narrow window: no sideways scroll with the player open",
+    "ok": true,
+    "detail": false
+  },
+  {
+    "name": "Replay playlist shows no previous button and an enabled next",
+    "ok": false,
+    "detail": {
+      "previous": false,
+      "next": false,
+      "nextDisabled": null
+    }
+  }
+]

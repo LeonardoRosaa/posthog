@@ -13,8 +13,4 @@ export const productGlobalModals: Record<string, () => Promise<ComponentType>> =
         import('../../products/logs/frontend/components/LogsViewer/LogsViewerModal/LogsViewerModalHost').then(
             (module) => module.LogsViewerModalHost
         ),
-    SessionPlayerModal: () =>
-        import('scenes/session-recordings/player/modal/SessionPlayerModalHost').then(
-            (module) => module.SessionPlayerModalHost
-        ),
 }
